@@ -10,7 +10,8 @@
       yield_to_robot: true                # 차 앞 진로 (앞 9 m, 옆 ±1.8 m)에 로봇이 있으면 제동하고 기다린다 (yield_ahead, yield_half_width)
       cars:
         - {name: car_a, start: [3.0, -14.0], end: [3.0, 26.0], speed: 3.0, t_start: 0.0}
-        # 시각 대신 조건으로 출발: 로봇 몸통이 사각형 [x0, y0, x1, y1] 안에 들어오면 delay초 뒤 (t_start는 쓰지 않는다)
+        # 시각 대신 조건으로 출발: 로봇 몸통이 사각형 [x0, y0, x1, y1] 안에 들어오면 delay초 뒤 (t_start는 쓰지 않는다).
+        # start_when: console 이면 숨어 기다리다 DIS 시나리오 콘솔의 spawn <이름>으로 나타나 출발한다 (remove <이름>: 제동하고 숨는다)
         - {name: car_b, start: [3.0, -26.0], end: [3.0, 14.0], speed: 3.0, start_when: {robot_in: [4.0, -3.0, 7.0, 3.0], delay: 0.0}}
 
 로봇 시뮬레이터는 지도 높이만 받는다 (차와 물리 작용 없음). 맵 서버 (--map-server)와 실시간 (--realtime)이 필요해 러너가 켠다.
@@ -50,15 +51,20 @@ class VehicleFleet:
         common = {k: cfg[k] for k in KEYS if k in cfg}
         self.procs, self.ready, self.bodies, self.poses = {}, {}, {}, {}
         self.triggers, self.started = {}, {}     # 조건 출발: {이름: (사각형, 지연)}, 출발 신호를 준 시뮬레이션 시각
+        self.console_cars, self.visible, self.removed = set(), {}, {}   # 콘솔로 나오는 차, 화면·LiDAR에 보이는지, 콘솔로 뺀 시각
         self.lock = threading.Lock()
         for c in cars:
             n = c["name"]
-            if c.get("start_when"):
-                sw = c["start_when"]
+            sw = c.get("start_when")
+            self.visible[n] = True
+            if sw == "console":
+                self.console_cars.add(n)
+                self.visible[n] = False                 # 숨어서 기다린다 (차 프로세스는 궤적도 지도 쓰기도 하지 않는다)
+            elif sw:
                 self.triggers[n] = [list(map(float, sw["robot_in"])), float(sw.get("delay", 0.0)), None]
             conf = dict(common, **{k: v for k, v in c.items() if k != "start_when"}, peers=[x for x in names if x != n], tcp=f"127.0.0.1:{port}", duration=duration,
                         grid={"half": [terrain.half_x, terrain.half_y], "res": terrain.res}, out=str(self.dir / f"{n}.json"))
-            if n in self.triggers:
+            if n in self.triggers or n in self.console_cars:
                 conf["t_start"] = None
             self.procs[n] = subprocess.Popen([py, str(ROOT / "cosim/vehicle_peer.py"), "--config", json.dumps(conf)], cwd=ROOT, env=env,
                                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.dir / f"{n}.log", "w"),
@@ -93,11 +99,58 @@ class VehicleFleet:
         return [dict(b, physics_source="Chrono", entity=n) for n in self.procs for b in self.bodies.get(n, [])]
 
     def stream_poses(self):
+        """숨은 차 (콘솔로 아직 안 나왔거나 뺀 차)는 땅속 깊이 둔다 (매니페스트는 그대로, 렌더러와 LiDAR에 보이지 않음)."""
         out = []
         with self.lock:
             for n in self.procs:
                 for b, v in zip(self.bodies.get(n, []), self.poses.get(n, [])):
-                    out.append((b["name"], np.array(v[:3]), np.array(v[3:])))
+                    pos = np.array(v[:3]) if self.visible[n] else np.array([v[0], v[1], -100.0])
+                    out.append((b["name"], pos, np.array(v[3:])))
+        return out
+
+    # ---- DIS 시나리오 콘솔 (spawn, remove, 상태 보고) ----
+    def _send(self, n, line):
+        if self.procs[n].poll() is not None:
+            return False
+        try:
+            self.procs[n].stdin.write(line + "\n")
+            self.procs[n].stdin.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
+
+    def state(self, n):
+        """hidden (콘솔로 나오기 전), waiting (조건 출발 전), removed (콘솔로 뺌), active (나와서 달리거나 선 차)."""
+        if n in self.removed:
+            return "removed"
+        if n in self.console_cars and n not in self.started:
+            return "hidden"
+        if n in self.triggers and n not in self.started:
+            return "waiting"
+        return "active"
+
+    def spawn(self, n, t):
+        """콘솔 spawn: 숨은 차가 나타나 출발한다."""
+        if self._send(n, "START"):
+            self.started[n], self.visible[n] = round(t, 2), True
+            self.removed.pop(n, None)
+            return True
+        return False
+
+    def remove(self, n, t):
+        """콘솔 remove: 제동하고 숨는다 (차 프로세스는 서 있는 차로 계속 돈다)."""
+        if self._send(n, "STOP"):
+            self.removed[n], self.visible[n] = round(t, 2), False
+            return True
+        return False
+
+    def status(self):
+        """상태 보고용: [{name, state, x, y}] (차체 위치, 차 프로세스가 마지막으로 보낸 것)."""
+        out = []
+        with self.lock:
+            for n in self.procs:
+                v = (self.poses.get(n) or [[np.nan, np.nan]])[0]
+                out.append({"name": n, "state": self.state(n), "x": round(float(v[0]), 2), "y": round(float(v[1]), 2)})
         return out
 
     def send_robot(self, x, y):
@@ -159,8 +212,10 @@ class VehicleFleet:
                 r = json.loads(f.read_text())
                 out[n] = {"sim_s": r["sim_s"], "max_lag_s": r["max_lag_s"], "state": r["state"], "along_m": r["along_m"],
                           "yields": r.get("yields", 0), "yield_s": r.get("yield_s", 0.0), "hash_mismatch": r["audit"].get("hash_mismatch")}
-                if n in self.triggers:
-                    out[n]["started_s"] = self.started.get(n)     # 조건 출발 시각 (None이면 조건이 맞지 않아 출발하지 않았다)
+                if n in self.triggers or n in self.console_cars:
+                    out[n]["started_s"] = self.started.get(n)     # 조건·콘솔 출발 시각 (None이면 출발하지 않았다)
+                if n in self.removed:
+                    out[n]["removed_s"] = self.removed[n]
             else:
                 out[n] = {"error": f"결과 없음 (종료 코드 {p.returncode}, {self.dir / f'{n}.log'})"}
         return out

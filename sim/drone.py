@@ -6,6 +6,7 @@
       max_accel: 2.0               # m/s^2
       gain: 1.5                    # 목표까지 거리 -> 원하는 속도 (1/s)
       start: [-3.0, 0.0, 1.5]      # 처음 위치 (월드, 빼면 처음 목표 지점)
+      start_when: console          # 꺼진 채 (숨김) 시작해 DIS 시나리오 콘솔의 drone on으로 나타난다 (drone off: 숨김). 빼면 처음부터
 
 움직임: 원하는 속도 = gain × (목표 - 위치) (max_speed로 자름), 속도는 그쪽으로 max_accel까지만 바뀐다. 몸체는 가속 방향으로
 기운다 (쿼드로터가 수평 가속을 내려면 그만큼 기울어야 한다: 기울기 = atan(a / g)). 머리는 로봇 쪽을 본다.
@@ -91,6 +92,8 @@ class FollowDrone:
         self.offset = np.asarray(c["offset"], float)
         self.max_speed, self.max_accel, self.gain = float(c["max_speed"]), float(c["max_accel"]), float(c["gain"])
         self.start = None if c.get("start") is None else np.asarray(c["start"], float)
+        self.active = c.get("start_when") != "console"       # 꺼져 있으면 움직이지 않고 렌더러·LiDAR에서 숨긴다
+        self.events = []                                     # (시각, "on" | "off")
         self.visuals = export_meshes()
         self.pos, self.vel, self.acc = None, np.zeros(3), np.zeros(3)
         self.quat = np.array([0.0, 0.0, 0.0, 1.0])
@@ -102,8 +105,17 @@ class FollowDrone:
         o = self.offset
         return np.asarray(robot_pos, float) + [c * o[0] - s * o[1], s * o[0] + c * o[1], o[2]]
 
+    def set_active(self, on, t=None):
+        """콘솔 drone on / off. 켜면 시작 위치 (없으면 그때의 목표 지점)에서 다시 시작한다."""
+        if on and not self.active:
+            self.pos, self.vel, self.acc = None, np.zeros(3), np.zeros(3)
+        self.active = bool(on)
+        self.events.append((None if t is None else round(t, 2), "on" if on else "off"))
+
     def update(self, dt, robot_pos, robot_yaw):
         """한 제어 주기. robot_pos: 로봇 몸통 (월드), robot_yaw (rad)."""
+        if not self.active:
+            return
         tgt = self.target(robot_pos, robot_yaw)
         if self.pos is None:
             self.pos = tgt.copy() if self.start is None else self.start.copy()
@@ -132,16 +144,27 @@ class FollowDrone:
 
     def mop(self):
         e = np.asarray(self.err) if self.err else np.zeros(1)
-        return {"drone_follow_err_mean_m": round(float(e.mean()), 3), "drone_follow_err_max_m": round(float(e.max()), 3),
-                "drone_speed_max_mps": round(self.max_speed_seen, 3), "drone_tilt_max_deg": round(self.max_tilt_deg, 2)}
+        out = {"drone_follow_err_mean_m": round(float(e.mean()), 3), "drone_follow_err_max_m": round(float(e.max()), 3),
+               "drone_speed_max_mps": round(self.max_speed_seen, 3), "drone_tilt_max_deg": round(self.max_tilt_deg, 2)}
+        if self.events:
+            out["drone_events"] = self.events
+        return out
 
     # ---- 렌더 스트림 (sim/stream.py build_manifest, Ros2StreamPublisher) ----
     def manifest_bodies(self):
         return [{"name": BODY, "physics_source": "kinematic", "entity": "drone", "visuals": self.visuals}]
 
     def stream_poses(self):
-        p = self.pos if self.pos is not None else np.zeros(3)
-        return [(BODY, np.array(p), self.quat.copy())]
+        """꺼져 있으면 땅속 깊이 둔다 (매니페스트는 그대로, 렌더러와 LiDAR에 보이지 않음)."""
+        if not self.active or self.pos is None:
+            return [(BODY, np.array([0.0, 0.0, -100.0]), np.array([0.0, 0.0, 0.0, 1.0]))]
+        return [(BODY, np.array(self.pos), self.quat.copy())]
+
+    def status(self):
+        """상태 보고용."""
+        if not self.active or self.pos is None:
+            return {"state": "off"}
+        return {"state": "on", "x": round(float(self.pos[0]), 2), "y": round(float(self.pos[1]), 2), "z": round(float(self.pos[2]), 2)}
 
 
 class RenderSources:

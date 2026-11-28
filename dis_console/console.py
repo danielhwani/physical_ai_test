@@ -16,6 +16,7 @@ import socket
 import sys
 import threading
 import time
+from pathlib import Path
 
 from . import auth
 from . import envelope as E
@@ -25,7 +26,7 @@ RESPONSE_TIMEOUT, RETRIES = 1.0, 3
 POLL_S, FINAL_TIMEOUT = 3.0, 30.0
 RESULT_NAMES = {v: k for k, v in E.RESULT_TO_STATUS.items() if k not in ("UNSUPPORTED", "FAILED")}
 
-HELP = """명령 (좌표는 세계 좌표 m: 원점 = 로봇 출발점, +x = 처음 바라본 방향. 끝에 @T를 붙이면 시뮬레이션 시각 T에 적용, 없으면 바로)
+HELP = """명령 (좌표는 세계 좌표 m: 원점 = 로봇 출발점, +x = 처음 바라본 방향. 끝에 @T를 붙이면 시뮬레이션 시각 T에, @+S면 지금부터 S초 뒤에 적용, 없으면 바로)
   cmd <vx> [yaw_rate]            로봇 이동 명령 (전진 m/s, 회전 rad/s)
   stop                           cmd 0 0
   rut <x> [width] [depth]        x 위치에 가로지르는 바퀴 자국 (기본 폭 0.25, 깊이 0.05, 평평한 바닥)
@@ -43,13 +44,17 @@ HELP = """명령 (좌표는 세계 좌표 m: 원점 = 로봇 출발점, +x = 처
   spawn [속도]                   HMMWV 투입 (Chrono 시나리오에 선언한 경로로 바로 출발, 기본 속도는 시나리오 값)
   spawn ahead [간격] [속도]      차가 로봇 앞 (간격, 기본 2.5) m 지점을 먼저 지나가도록 시뮬레이터가 출발 시각을 맞춤
   despawn                        HMMWV 제거 (제동하고 숨김)
+  spawn <차 이름>                 별도 프로세스 차 등장 (시나리오 vehicles.cars에 start_when: console로 둔 차. 숨어 있다가 나타나 출발)
+  remove <차 이름>                별도 프로세스 차 퇴장 (제동하고 숨김)
+  drone on / drone off           촬영 드론 등장 / 퇴장 (시나리오 drone)
   soil <hard|firm|soft|mud>      흙 상태 (Chrono SCM, 무른 흙 foot_soil이면 로봇 발의 기본 흙도. 지역 흙은 그대로)
   freeze / resume                일시정지 / 재개 (freeze는 @T 가능)
   end                            시험 종료 (기록·MOP 저장, @T 가능)
   release / take                 제어권 내놓기 (관찰 콘솔이 됨) / 다시 받기
   status                         마지막 주기 보고
   watch                          주기 보고 계속 표시 켜기/끄기
-  help / quit"""
+  help / quit
+스크립트 (--script 파일): 한 줄에 명령 하나. # 뒤는 주석, sleep <초>는 그만큼 기다림 (벽시계). 각 명령은 적용될 때까지 기다린다 (@T면 T까지)"""
 
 
 class Console:
@@ -269,7 +274,13 @@ class Console:
         if faults:
             text += "  고장: " + ", ".join(n + ("" if left is None else f"({left:.1f} s)") for n, left in faults.items())
         for v in r.get("vehicles") or []:
-            text += f"  {v['type']} x={v['x']:.1f} y={v['y']:.1f} {v['speed']:.1f} m/s"
+            if "name" in v:                                   # 별도 프로세스 차: 이름, 상태 (hidden / waiting / active / removed)
+                text += f"  {v['name']}:{v['state']}" + (f" x={v['x']:.1f} y={v['y']:.1f}" if v["state"] == "active" else "")
+            else:
+                text += f"  {v['type']} x={v['x']:.1f} y={v['y']:.1f} {v['speed']:.1f} m/s"
+        dr = r.get("drone")
+        if dr:
+            text += f"  drone:{dr['state']}" + (f" x={dr['x']:.1f} y={dr['y']:.1f} z={dr['z']:.1f}" if dr["state"] == "on" else "")
         if r.get("frozen"):
             text += "  [일시정지]"
         if r.get("control_owner") is None:
@@ -282,13 +293,20 @@ class Console:
 FAULT_ALIASES = {"lidar": "lidar_blackout", "link": "link_loss", "imu": "imu_bias", "battery": "battery_low"}
 
 
-def parse_command(line, pose=None):
+def parse_command(line, pose=None, now=None):
     """콘솔 한 줄 -> (메시지 종류, body). 표시만 하는 명령이면 (이름, None).
-    pose: ahead 명령용 로봇 위치 예측 함수 (t_apply -> x, y, yaw). Console.predict_pose"""
+    pose: ahead 명령용 로봇 위치 예측 함수 (t_apply -> x, y, yaw). Console.predict_pose
+    now: @+S (지금부터 S초 뒤)용 지금 시뮬레이션 시각 함수 (마지막 주기 보고)"""
     line, t_apply = line.strip(), None
     m = re.search(r"\s@(\S+)$", line)
     if m:
-        t_apply, line = float(m.group(1)), line[:m.start()].rstrip()
+        v, line = m.group(1), line[:m.start()].rstrip()
+        if v.startswith("+"):
+            if now is None or now() is None:
+                raise ValueError("@+S는 주기 보고를 받은 뒤에 쓸 수 있다 (접속 후)")
+            t_apply = round(now() + float(v[1:]), 3)
+        else:
+            t_apply = float(v)
     if not line:
         return None, None
     op, _, rest = line.partition(" ")
@@ -347,6 +365,14 @@ def parse_command(line, pose=None):
         body, kind = {"fault": name, "duration": dur, "params": params}, P.INJECT_FAULT
     elif op == "clear":
         body, kind = {"fault": FAULT_ALIASES.get(a[0], a[0])}, P.CLEAR_FAULT
+    elif op == "spawn" and a and a[0] != "ahead" and not re.fullmatch(r"[0-9.]+", a[0]):
+        body, kind = {"entity_type": "HMMWV", "name": a[0]}, P.CREATE_ENTITY     # 별도 프로세스 차 (vehicles)
+    elif op == "remove":
+        body, kind = {"entity_type": "HMMWV", "name": a[0]}, P.REMOVE_ENTITY
+    elif op == "drone":
+        if not a or a[0] not in ("on", "off"):
+            raise ValueError("drone on 또는 drone off")
+        body, kind = {"entity_type": "DRONE"}, (P.CREATE_ENTITY if a[0] == "on" else P.REMOVE_ENTITY)
     elif op == "spawn":
         if a and a[0] == "ahead":
             body = {"entity_type": "HMMWV", "cross_ahead": float(a[1]) if len(a) > 1 else 2.5,
@@ -394,6 +420,7 @@ def main():
     ap.add_argument("--entity", default=str(P.CONSOLE_ENTITY), help="콘솔 Entity ID site/app/entity")
     ap.add_argument("--exercise", type=int, default=P.EXERCISE_ID)
     ap.add_argument("--send", action="append", metavar="CMD", help="이 명령들을 차례로 보내고(각각 완료까지) 끝낸다")
+    ap.add_argument("--script", metavar="FILE", help="스크립트 파일의 명령을 차례로 보내고 끝낸다 (한 줄에 명령 하나, # 주석, sleep <초>)")
     ap.add_argument("--observe", action="store_true", help="관찰만 (주기 보고를 받고 명령은 못 함). 제어권은 다른 콘솔에")
     ap.add_argument("--key", metavar="FILE", help="인증 공유 키 파일 (시뮬레이터 --dis-key와 같은 파일)")
     args = ap.parse_args()
@@ -408,6 +435,9 @@ def main():
                 print("  응답 없음: 시뮬레이터가 꺼져 있거나 인증을 쓰는 중일 수 있다 (--key)")
             sys.exit(1)
         lines = args.send
+        if args.script:                                   # 스크립트 파일: 한 줄에 명령 하나 (# 주석, 빈 줄 무시)
+            lines = (lines or []) + [ln.split("#", 1)[0].strip() for ln in Path(args.script).read_text().splitlines()]
+            lines = [ln for ln in lines if ln]
         if lines is None:
             print(HELP)
             try:
@@ -425,8 +455,11 @@ def main():
                 print(f"dis> {line}")
             else:
                 break
+            if line.split()[:1] == ["sleep"]:                # 스크립트: 벽시계로 기다리기
+                time.sleep(float(line.split()[1]))
+                continue
             try:
-                kind, body = parse_command(line, con.predict_pose)
+                kind, body = parse_command(line, con.predict_pose, lambda: (con.report or {}).get("t_sim"))
             except (ValueError, IndexError, json.JSONDecodeError) as e:
                 print(f"  {e}")
                 continue

@@ -1331,7 +1331,35 @@ dis> spawn ahead         # 차가 로봇 앞 2.5 m 지점을 먼저 지나가도
 dis> soil soft           # 흙을 무르게 (hard / firm / soft / mud)
 # 명령을 차례로 보내고 끝내기 (각각 완료까지 기다림)
 python -m dis_console.console --send "cmd 0.35" --send "rut 3.0 @12"
+# 콘솔로 조작하는 현장 (2026-11-29): 시나리오에는 지형, 로봇, 차 자리, 드론만. 로봇 명령, 차 등장, 드론 등장은 콘솔로
+python -m sim.runner scenarios/console_field.yaml --dis-port 3000 --dis-wait --godot
+dis> drone on            # 촬영 드론 등장 (drone off: 퇴장)
+dis> cmd 0.25
+dis> spawn car_a         # 별도 프로세스 차 등장 (시나리오에 start_when: console로 둔 차. 숨어 있다가 나타나 출발)
+dis> spawn car_b @+2     # 지금부터 2초 뒤 (@T는 시뮬레이션 시각 T)
+dis> remove car_a        # 차 퇴장 (제동하고 숨김)
+# 스크립트 파일 (한 줄에 명령 하나, # 주석, sleep <초>는 벽시계로 기다림, 각 명령은 적용될 때까지 기다림)
+python -m dis_console.console --sim 127.0.0.1:3000 --script scenarios/console_field.dis
 ```
+
+**콘솔로 조작하는 현장** (2026-11-29, `scenarios/console_field.yaml`, `scenarios/console_field.dis`): 운용자 조작, 차 등장, 또 다른 차 등장, 드론 등장을
+시나리오 파일과 소스 코드에서 떼어 콘솔 (사람이 입력하거나 스크립트)에서 정한다.
+- 시나리오에는 무엇이 있을 수 있는지 (차 자리: 길과 속도, 드론 설정)만 적고 `start_when: console`로 둔다. 언제 나오는지는 콘솔이 정한다.
+  - 차 (`vehicles.cars[].start_when: console`): 차 프로세스는 처음부터 떠 있지만 숨어서 (화면과 LiDAR에서 땅속 100 m) 제동하고 기다린다.
+    기다리는 동안은 궤적을 보내지 않고 지도에도 쓰지 않는다 (다른 차가 고스트로 누르지 않고 지도에 자국이 생기지 않는다).
+    `spawn <이름>`이면 러너가 차 프로세스 표준 입력에 `START`를 줘 나타나 출발하고, `remove <이름>`이면 `STOP`을 줘 제동하고 숨는다 (그 뒤로도 서 있는 차로 돈다).
+    차 프로세스가 처음부터 떠 있어 등장이 즉시이고, 서로의 자국도 지금처럼 맞게 남는다. 고스트 재생은 늦게 시작한 궤적을 그 시각으로 바로 건너뛰어 받는다.
+  - 드론 (`drone.start_when: console`): 꺼진 채 (숨김) 시작해 `drone on`이면 시작 위치 (없으면 그때의 목표 지점)에서 나타나 따라가고, `drone off`면 숨는다.
+- 콘솔 메시지: `Event_CreateEntity` / `Event_RemoveEntity`에 `name` (별도 프로세스 차)과 `entity_type: DRONE`을 더했다. 이름 없는 HMMWV 요청은 예전처럼 같은 프로세스 Chrono 슬롯이다.
+  거부: `NO_ENTITY_SLOT` (모르는 차), `NOT_CONSOLE` (조건 출발 `robot_in`이나 시각 출발 차), `ENTITY_ACTIVE` (이미 나옴, 예약됨), `ENTITY_NOT_ACTIVE`,
+  `ENTITY_REMOVED` (뺀 차는 다시 부를 수 없다), `NO_NAME` (차 이름 없이 spawn), `NO_DRONE`, `NOT_SUPPORTED` (별도 프로세스 차의 spawn ahead).
+- 주기 보고 (`status`, `watch`)에 차마다 이름과 상태 (`hidden` 나오기 전, `waiting` 조건 출발 전, `active`, `removed`)와 위치, 드론 상태 (`on` 위치 / `off`)가 나온다.
+  MOP: 차마다 `started_s`, `removed_s`, 드론 `drone_events` ([시각, on | off]).
+- 시간 지정: `@T` (시뮬레이션 시각 T), `@+S` (마지막 주기 보고 시각부터 S초 뒤. 주기 보고가 0.2초마다라 최대 0.2초 앞당겨질 수 있다).
+- 확인 (스크립트 `console_field.dis`, 2026-11-29): drone on (0.0초), cmd 0.25, spawn car_a (14.2초), spawn car_b @+2 (16.0초), 차 감시가 16.1 ~ 32.5초 로봇을 세움,
+  로봇이 자국을 건너 12.1 m, remove car_a와 drone off (61.1초), end @+5 (65.9초). 넘어지지 않음, 실시간 1.0배, 차 늦음 0.06초, 지도 대조 0.
+  시험: `test_dis_console.py`의 `test_console_drone_and_vehicle_slots` (차 프로세스 없이 차 관리자 코드에 가짜 프로세스를 붙여 거부·신호·상태 보고·@+S 확인).
+- 그 밖: 콘솔 `cmd`와 `/cmd_vel` (`--cmd-vel`)을 함께 쓰면 마지막에 온 것이 이긴다. 조건 출발 차 (`robot_in`)도 이제 출발 전에는 조용히 기다린다 (보이지만 지도에 쓰지 않는다).
 
 **구조**
 ```
@@ -1356,8 +1384,8 @@ python -m dis_console.console --send "cmd 0.35" --send "rut 3.0 @12"
 | `Event_AddTerrainPatch` | `patch`, (`t_apply`) | 지형 변경: bump / rough / ramp / rut (시나리오 `patches`와 같은 형식). Complete에 `robot_rel` |
 | `Event_InjectFault` | `fault`, `duration`(없으면 해제까지), `params`, (`t_apply`) | 고장 주입 (아래 표) |
 | `Event_ClearFault` | `fault`, (`t_apply`) | 고장 해제. 걸려 있지 않으면 거부 `FAULT_NOT_ACTIVE` |
-| `Event_CreateEntity` | `entity_type`(HMMWV), `speed`, `cross_ahead`, (`t_apply`) | 개체 투입 (Chrono 시나리오, 아래 설명). `cross_ahead`: 로봇 앞을 지나가도록 출발 시각 자동 |
-| `Event_RemoveEntity` | `entity_type`, (`t_apply`) | 개체 제거: 제동하고 숨김 |
+| `Event_CreateEntity` | `entity_type`(HMMWV / DRONE), `name`(별도 프로세스 차), `speed`, `cross_ahead`, (`t_apply`) | 개체 투입. 이름 없는 HMMWV: 같은 프로세스 Chrono 슬롯 (`cross_ahead`: 로봇 앞을 지나가도록 출발 시각 자동). 이름 있으면 별도 프로세스 차, DRONE은 드론 켜기 (위 "콘솔로 조작하는 현장") |
+| `Event_RemoveEntity` | `entity_type`, `name`, (`t_apply`) | 개체 제거: 제동하고 숨김 (DRONE: 드론 끄기) |
 | `Event_SetSoil` | `preset`(hard/firm/soft/mud) 또는 `soil`(SCM 값 8개), (`t_apply`) | 흙 상태 (Chrono SCM, 이후 생기는 변형에 적용. 무른 흙 `foot_soil`이면 로봇 발의 기본 흙도) |
 | `Event_Freeze` / `Event_Resume` | (`t_apply`) / – | 일시정지 / 재개. 재개는 바로 (정지 중에는 시뮬레이션 시각이 멈춤) |
 | `Event_Stop` | (`t_apply`) | 시험 종료: 기록과 MOP 저장 (`stopped_by_console`) |

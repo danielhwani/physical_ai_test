@@ -1,0 +1,13 @@
+# DIS 시나리오 콘솔 스크립트 예 (scenarios/console_field.yaml):
+#   python -m dis_console.console --sim 127.0.0.1:3000 --script scenarios/console_field.dis
+# 한 줄에 명령 하나 (python -m dis_console.console의 help와 같은 명령). # 뒤는 주석. sleep <초>는 벽시계로 기다린다.
+# 각 명령은 적용될 때까지 기다린다 (@T, @+S로 예약하면 그 시각까지).
+drone on                 # 촬영 드론 등장
+cmd 0.25                 # 로봇 출발 (요철을 지나 길 쪽으로)
+sleep 14                 # 로봇이 x 약 3 m에 올 때까지
+spawn car_a              # 차 1 등장: 로봇 왼쪽 앞에서 다가와 지나간다 (로봇의 차 감시가 로봇을 세운다)
+spawn car_b @+2          # 차 2는 2초 뒤
+sleep 45                 # 두 차가 지나가고 로봇이 자국을 건너는 동안
+remove car_a             # 차 1 퇴장 (제동하고 숨김)
+drone off                # 드론 퇴장
+end @+5                  # 5초 뒤 시험 종료 (기록과 MOP 저장)

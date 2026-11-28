@@ -54,7 +54,7 @@ REPORT = "Report_SimStatus"
 HEARTBEAT = "Report_ConsoleHeartbeat"
 SUPPORTED = [CONNECT, RELEASE_CONTROL, SET_COMMAND, ADD_PATCH, INJECT_FAULT, CLEAR_FAULT, CREATE_ENTITY, REMOVE_ENTITY, SET_SOIL,
              FREEZE, RESUME, STOP]
-ENTITY_TYPES = ("HMMWV",)
+ENTITY_TYPES = ("HMMWV", "DRONE")   # HMMWV: name 없으면 같은 프로세스 Chrono 슬롯, 있으면 별도 프로세스 차 (vehicles). DRONE: 촬영 드론
 # 흙 (Bekker-Wong + Janosi, Chrono SCM). 자국 깊이는 HMMWV 기준 이 PC 측정값 (scenarios/vehicle_crossing*.yaml).
 # Go2 발(반지름 2.2 cm) 기준 (sim/foot_soil.py, README "무른 흙과 로봇 발"): 정지 침하는 발 하중 37 N / 75 N(트롯 디딤)에서,
 # 걸을 때는 flat_trot 디딤 평균. 이름과 달리 soft도 로봇에게는 아주 무른 흙이다 (보통 흙길은 firm).

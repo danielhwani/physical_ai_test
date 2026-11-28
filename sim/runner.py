@@ -299,11 +299,17 @@ class Simulation:
                 self._set_fault(e["fault"], e.get("duration"), e.get("params") or {})
             elif e["action"] == "clear_fault":
                 self._clear_fault(e["fault"])
-            elif e["action"] == "create_entity":    # 개체 투입 (Chrono 차량 슬롯)
-                self.cosim.spawn_vehicle(e.get("speed"))
-                self.cosim.near_event_sent = False
-            elif e["action"] == "remove_entity":
-                self.cosim.remove_vehicle()
+            elif e["action"] in ("create_entity", "remove_entity"):
+                on = e["action"] == "create_entity"
+                if e.get("entity_type") == "DRONE":   # 촬영 드론 켜기 / 끄기 (sim/drone.py)
+                    self.drone.set_active(on, self.data.time)
+                elif e.get("name"):                   # 별도 프로세스 차 (sim/vehicle_fleet.py, start_when: console)
+                    (self.fleet.spawn if on else self.fleet.remove)(e["name"], self.data.time)
+                elif on:                              # 같은 프로세스 Chrono 차량 슬롯
+                    self.cosim.spawn_vehicle(e.get("speed"))
+                    self.cosim.near_event_sent = False
+                else:
+                    self.cosim.remove_vehicle()
             elif e["action"] == "set_soil":         # 흙 바꾸기: Chrono 흙(HMMWV)과 무른 흙 발 상호작용의 기본 흙
                 if self.cosim is not None:
                     self.cosim.set_soil(e["soil"])
@@ -321,7 +327,7 @@ class Simulation:
             elif e["action"] == "map_write":
                 desc += f" {e['msg']['op']} {e['msg']['writer']}"
             elif e["action"] in ("create_entity", "remove_entity"):
-                desc += f" {e.get('entity_type', 'HMMWV')}"
+                desc += f" {e.get('entity_type', 'HMMWV')}" + (f" {e['name']}" if e.get("name") else "")
             elif e["action"] == "set_soil":
                 desc += f" {e.get('preset', 'custom')}"
             elif e["action"] in ("inject_fault", "clear_fault"):
@@ -791,7 +797,8 @@ def run(args):
                     q_des=np.asarray(sim.low_cmd["q_des"]),
                     terrain_version=sim.terrain.version)
             if sim.drone is not None:
-                rec.log(drone_pos=sim.drone.pos, drone_quat_xyzw=sim.drone.quat)
+                on = sim.drone.active and sim.drone.pos is not None      # 꺼져 있으면 NaN
+                rec.log(drone_pos=sim.drone.pos if on else np.full(3, np.nan), drone_quat_xyzw=sim.drone.quat if on else np.full(4, np.nan))
             if sim.cosim is not None and sim.cosim.has_vehicle:
                 rec.log(vehicle_pos=sim.cosim.vehicle["pos"], vehicle_speed=sim.cosim.vehicle["speed"])
 

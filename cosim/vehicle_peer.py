@@ -14,7 +14,9 @@
   [{"name": "<차 이름>_<바디>", "visuals": [{mesh, pos, quat, rgba}]}]. 러너가 "GO <epoch>" 한 줄을 주면 epoch (time.time)를 시각 0으로 달린다.
   달리는 동안 "POSE <JSON>" 줄을 50 Hz로: [t, [[x, y, z, qx, qy, qz, qw], ...]] (READY의 바디 순서, 외형 기준 프레임). 러너가 렌더러 TF로 보낸다.
   러너는 달리는 동안 로봇 몸통 위치를 "ROBOT <x> <y>" 줄로 20 Hz로 준다 (양보 판단용, 시뮬레이터 참값). 차는 50 ms마다 표준 입력을 비운다.
-  t_start가 null이면 "START" 줄을 받을 때까지 제동하고 기다리다 출발한다 (러너가 시나리오의 start_when 조건을 보고 준다).
+  t_start가 null이면 "START" 줄을 받을 때까지 제동하고 기다리다 출발한다 (러너가 시나리오의 start_when 조건이나 콘솔 spawn을 보고 준다).
+  기다리는 동안은 궤적을 보내지 않고 지도에도 쓰지 않는다 (숨어 있는 차: 다른 차가 고스트로 누르지 않고, 지도에 자국이 생기지 않는다).
+  "STOP" 줄이면 제동하고 선다 (콘솔 remove. 그 뒤로도 서 있는 차로 궤적을 보낸다).
   표준 입력이 닫히면 (러너가 끝남) 마지막 자국과 궤적 끝을 보내고 결과를 out에 쓰고 끝낸다. 진행 기록은 표준 오류로.
 
 config (JSON):
@@ -415,10 +417,12 @@ def main():
         t = s.GetChTime()
         if k % POSE_EVERY == 0:
             print(poses_line(t), flush=True)
-        if k % every == 0:
+        quiet = car.state == "wait" and math.isinf(car.t_start)    # 출발 신호를 기다리는 숨은 차: 궤적도 지도 쓰기도 하지 않는다
+        if k % every == 0 and not quiet:
             m.send_traj(name, k, every, [car.wheel_frame()], tire)
         if (k + 1) % WRITE_EVERY == 0:
-            write(t)
+            if not quiet:
+                write(t)
             x, y, z = car.pos()
             track.append((t, x, y, z, car.car.GetVehicle().GetSpeed(), time.perf_counter() - wall0 - t, float(car.yielding)))   # 늦음 (s), 양보 중
         if k % INPUT_EVERY == 0:
@@ -426,9 +430,12 @@ def main():
                 f = ln.split()
                 if f[0] == "ROBOT":
                     car.robot_xy = (float(f[1]), float(f[2]))
-                elif f[0] == "START":                      # 출발 조건 (start_when)이 맞았다: 지금 출발
+                elif f[0] == "START":                      # 출발 조건 (start_when)이 맞았거나 콘솔 spawn: 지금 출발
                     car.t_start = min(car.t_start, t)
                     log(f"{name}: 출발 신호 t {t:.2f} s")
+                elif f[0] == "STOP":                       # 콘솔 remove: 제동하고 선다
+                    car.state = "stop"
+                    log(f"{name}: 정지 신호 t {t:.2f} s")
             closed = inp.eof                               # 러너가 끝났다
             car.check_yield()
         k += 1
@@ -437,7 +444,8 @@ def main():
             time.sleep(t - now)
         else:
             lag = max(lag, now - t)
-    write(t)
+    if not (car.state == "wait" and math.isinf(car.t_start)):    # 한 번도 나오지 않은 차는 지도에 쓰지 않는다
+        write(t)
     m.send_traj(name, k, every, np.zeros((0, 4, 13)), tire, end=True)
     au = m.audit(wait_s=20.0)
     out = {"name": name, "sim_s": round(t, 3), "max_lag_s": round(lag, 4), "state": car.state, "along_m": round(car.along(), 3),

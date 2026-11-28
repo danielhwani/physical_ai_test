@@ -206,12 +206,19 @@ class DisScenarioServer:
                 e["action"] == "inject_fault" and e["fault"] == p.body.get("fault") for e in self.sim.events):
             return self._reject(h, key, "DENIED", "FAULT_NOT_ACTIVE")
         cosim = self.sim.cosim
-        if p.type in (P.CREATE_ENTITY, P.REMOVE_ENTITY) and cosim is None:
+        if p.type in (P.CREATE_ENTITY, P.REMOVE_ENTITY):
+            bad = self._check_entity(p)
+            if bad:
+                return self._reject(h, key, *bad)
+        if p.type in (P.CREATE_ENTITY, P.REMOVE_ENTITY) and (p.body.get("name") or str(p.body.get("entity_type", "")).upper() == "DRONE"):
+            pass                                      # 별도 프로세스 차, 드론: 위에서 검사했다
+        elif p.type in (P.CREATE_ENTITY, P.REMOVE_ENTITY) and cosim is None:
             return self._reject(h, key, "DENIED", "NO_CHRONO", "개체는 Chrono 시나리오에서만 (예: scenarios/dis_chrono.yaml)")
         if p.type == P.SET_SOIL and cosim is None and getattr(self.sim, "foot_soil", None) is None:
             return self._reject(h, key, "DENIED", "NO_SOIL", "흙은 Chrono 시나리오나 무른 흙(foot_soil) 시나리오에서만 "
                                                              "(예: scenarios/dis_chrono.yaml, scenarios/soil_strip.yaml)")
-        if p.type in (P.CREATE_ENTITY, P.REMOVE_ENTITY):
+        if p.type in (P.CREATE_ENTITY, P.REMOVE_ENTITY) and not p.body.get("name") and \
+                str(p.body.get("entity_type", "HMMWV")).upper() != "DRONE":
             if not cosim.has_vehicle:
                 return self._reject(h, key, "DENIED", "NO_ENTITY_SLOT", "시나리오 chrono.vehicle이 없다")
             if p.type == P.CREATE_ENTITY and cosim.vehicle_visible:
@@ -233,6 +240,45 @@ class DisScenarioServer:
         events.insert(bisect.bisect_right([e["t"] for e in events], t), event)
         h["event"] = event
         self._respond(h, *key, "ACCEPTED", {"scheduled_t": round(t, 6), **({"frozen": True} if self.sim.frozen else {})})
+
+    def _check_entity(self, p):
+        """별도 프로세스 차 (name)와 드론 요청 검사. 거부면 (상태, 이유, 설명), 아니면 None (같은 프로세스 Chrono 슬롯은 따로 검사)."""
+        sim, b = self.sim, p.body
+        etype, name, create = str(b.get("entity_type", "HMMWV")).upper(), b.get("name"), p.type == P.CREATE_ENTITY
+        if etype == "DRONE":
+            dr = getattr(sim, "drone", None)
+            if dr is None:
+                return "DENIED", "NO_DRONE", "시나리오에 drone이 없다 (예: scenarios/console_field.yaml)"
+            if create and dr.active:
+                return "DENIED", "ENTITY_ACTIVE", "드론이 이미 켜져 있다"
+            if not create and not dr.active:
+                return "DENIED", "ENTITY_NOT_ACTIVE", "드론이 이미 꺼져 있다"
+            return None
+        fleet = getattr(sim, "fleet", None)
+        if not name:
+            if sim.cosim is None and fleet is not None:
+                return "DENIED", "NO_NAME", f"차 이름을 준다: spawn <이름> (있는 차: {', '.join(fleet.procs)})"
+            return None
+        if fleet is None or name not in fleet.procs:
+            have = ", ".join(fleet.procs) if fleet is not None else "없음 (시나리오 vehicles)"
+            return "DENIED", "NO_ENTITY_SLOT", f"차 {name}이 없다 (있는 차: {have})"
+        if b.get("cross_ahead") is not None:
+            return "DENIED", "NOT_SUPPORTED", "spawn ahead는 같은 프로세스 Chrono 차만 (별도 프로세스 차는 spawn <이름>)"
+        st = fleet.state(name)
+        if create:
+            if st == "waiting":
+                return "DENIED", "NOT_CONSOLE", f"{name}은 조건 출발 차다 (start_when: robot_in). 콘솔로 부르려면 start_when: console"
+            if st == "active" and name not in fleet.console_cars:
+                return "DENIED", "NOT_CONSOLE", f"{name}은 시각으로 출발하는 차다 (t_start). 콘솔로 부르려면 start_when: console"
+            if st == "active":
+                return "DENIED", "ENTITY_ACTIVE", f"{name}은 이미 나와 있다"
+            if st == "removed":
+                return "DENIED", "ENTITY_REMOVED", f"{name}은 이미 뺐다 (다시 부를 수 없다)"
+            if any(e["action"] == "create_entity" and e.get("name") == name for e in sim.events):
+                return "DENIED", "ENTITY_ACTIVE", f"{name}은 이미 예약돼 있다"
+        elif st != "active":
+            return "DENIED", "ENTITY_NOT_ACTIVE", f"{name}은 나와 있지 않다 ({st})"
+        return None
 
     # ---- 개체 투입 시각 맞추기 (cross_ahead): 차가 로봇 진행선의 로봇 앞 gap m 지점을 로봇보다 먼저 지나가게 ----
     LEAD = 0.3            # 차 꼬리가 지나간 뒤 로봇이 그 지점에 오기까지 여유 (s)
@@ -327,12 +373,13 @@ class DisScenarioServer:
             etype = str(b.get("entity_type", "HMMWV")).upper()
             if etype not in P.ENTITY_TYPES:
                 raise ValueError(f"모르는 개체: {etype} (지원: {', '.join(P.ENTITY_TYPES)})")
+            name = {"name": str(b["name"])} if b.get("name") else {}
             if p.type == P.REMOVE_ENTITY:
-                return {"action": "remove_entity", "entity_type": etype}
+                return {"action": "remove_entity", "entity_type": etype, **name}
             speed = b.get("speed")
             if speed is not None and not 0 < float(speed) <= 15.0:
                 raise ValueError("speed는 0 < v <= 15 m/s")
-            return {"action": "create_entity", "entity_type": etype, "speed": None if speed is None else float(speed)}
+            return {"action": "create_entity", "entity_type": etype, "speed": None if speed is None else float(speed), **name}
         if p.type == P.SET_SOIL:
             if "preset" in b:
                 if b["preset"] not in P.SOIL_PRESETS:
@@ -405,9 +452,11 @@ class DisScenarioServer:
                 "faults": {n: (None if f["until"] is None else round(f["until"] - d.time, 2)) for n, f in sim.faults.items()},
                 "frozen": sim.frozen, "comm_state": self.comm_state,
                 "control_owner": None if self.owner is None else str(self.owner),
-                "vehicles": [] if sim.cosim is None or not sim.cosim.vehicle_visible else [
+                "vehicles": ([] if sim.cosim is None or not sim.cosim.vehicle_visible else [
                     {"type": "HMMWV", "x": round(sim.cosim.vehicle["pos"][0], 2), "y": round(sim.cosim.vehicle["pos"][1], 2),
-                     "speed": round(sim.cosim.vehicle["speed"], 2)}]}
+                     "speed": round(sim.cosim.vehicle["speed"], 2)}])
+                + ([] if getattr(sim, "fleet", None) is None else [dict(v, type="HMMWV") for v in sim.fleet.status()]),
+                **({} if getattr(sim, "drone", None) is None else {"drone": sim.drone.status()})}
         for ent, addr in self.consoles.items():
             pdu = E.DataPdu(self.exercise_id, P.SIM_ENTITY, ent, P.payload(P.REPORT, body))
             self._send(E.encode(pdu), addr)

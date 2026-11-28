@@ -320,6 +320,70 @@ def test_entity_and_soil_with_chrono():
         con.close(); sim.dis.close(); sim.close()
 
 
+def test_console_drone_and_vehicle_slots():
+    """콘솔 drone on/off, spawn/remove <차 이름> (별도 프로세스 차, start_when: console): 받아들이고 거부하는 경우, 차 프로세스에 가는 신호,
+    상태 보고, @+S. 차 프로세스는 띄우지 않고 차 관리자 (sim/vehicle_fleet.py)의 코드에 표준 입력만 기록하는 가짜 프로세스를 붙인다."""
+    import threading
+    from sim.drone import FollowDrone
+    from sim.vehicle_fleet import VehicleFleet
+
+    class FakeProc:
+        def __init__(self):
+            self.stdin = io.StringIO()
+
+        def poll(self):
+            return None
+
+    fleet = VehicleFleet.__new__(VehicleFleet)
+    fleet.procs = {"car_a": FakeProc(), "car_b": FakeProc()}
+    fleet.console_cars, fleet.triggers = {"car_a"}, {"car_b": [[4.0, -3.0, 7.0, 3.0], 0.0, None]}   # car_b는 조건 출발 차
+    fleet.started, fleet.removed, fleet.visible = {}, {}, {"car_a": False, "car_b": True}
+    fleet.bodies = {"car_a": [{"name": "car_a_Chassis_body"}], "car_b": [{"name": "car_b_Chassis_body"}]}
+    fleet.poses = {"car_a": [[9.0, -20.0, 0.5, 0, 0, 0, 1]], "car_b": [[6.5, -32.0, 0.5, 0, 0, 0, 1]]}
+    fleet.lock = threading.Lock()
+    sim = _sim()
+    sim.fleet = fleet
+    sim.drone = FollowDrone({"start_when": "console"})
+    con = _console(sim)
+
+    def req(line):
+        return _drive(sim, con, con.request(*parse_command(line, con.predict_pose, lambda: (con.report or {}).get("t_sim"))))
+
+    try:
+        _drive(sim, con, con.request(P.CONNECT))
+        assert sim.drone.stream_poses()[0][1][2] < -50 and fleet.stream_poses()[0][1][2] < -50   # 처음엔 숨김
+        for line, code in (("drone off", "ENTITY_NOT_ACTIVE"), ("spawn car_x", "NO_ENTITY_SLOT"), ("spawn car_b", "NOT_CONSOLE"),
+                           ("remove car_a", "ENTITY_NOT_ACTIVE"), ("spawn", "NO_NAME")):
+            st, body = req(line)
+            assert st == "DENIED" and body["reason_code"] == code, (line, body)
+        assert req("drone on @0.2")[0] == "COMPLETED" and sim.drone.active
+        _step(sim, 5)
+        assert sim.drone.stream_poses()[0][1][2] > 1.0                 # 나타나 로봇 위쪽을 난다
+        assert req("drone on")[1]["reason_code"] == "ENTITY_ACTIVE"
+        _step(sim, 20)                                                 # 주기 보고 (0.2 s)
+        assert con.report and con.report["drone"]["state"] == "on"
+        assert [v["state"] for v in con.report["vehicles"]] == ["hidden", "waiting"]
+        st, body = req("spawn car_a @+0.3")                            # 지금부터 0.3초 뒤
+        assert st == "COMPLETED" and body["applied_t"] > con.report["t_sim"] - 0.5, body
+        assert fleet.procs["car_a"].stdin.getvalue() == "START\n" and fleet.state("car_a") == "active"
+        assert fleet.stream_poses()[0][1][2] > 0                       # 나타났다
+        assert req("spawn car_a")[1]["reason_code"] == "ENTITY_ACTIVE"
+        assert req("remove car_a")[0] == "COMPLETED" and fleet.procs["car_a"].stdin.getvalue() == "START\nSTOP\n"
+        assert fleet.stream_poses()[0][1][2] < -50 and fleet.state("car_a") == "removed"
+        assert req("spawn car_a")[1]["reason_code"] == "ENTITY_REMOVED"
+        assert req("drone off")[0] == "COMPLETED" and sim.drone.stream_poses()[0][1][2] < -50
+        assert [e[1] for e in sim.drone.events] == ["on", "off"]
+    finally:
+        con.close(); sim.dis.close(); sim.close()
+    try:
+        parse_command("spawn car_a @+2", now=lambda: None)
+        raise AssertionError("주기 보고 전에는 @+S를 거부해야 한다")
+    except ValueError:
+        pass
+    assert parse_command("spawn car_a @+2", now=lambda: 10.0)[1] == {"entity_type": "HMMWV", "name": "car_a", "t_apply": 12.0}
+    assert parse_command("spawn 4")[1] == {"entity_type": "HMMWV", "speed": 4.0}          # 같은 프로세스 Chrono 슬롯 (예전 그대로)
+
+
 def test_soil_changes_robot_foot_soil():
     """무른 흙(foot_soil) 시나리오: 콘솔 soil 명령이 로봇 발의 기본 흙을 바꾼다 (Chrono 없이). 지역 흙은 그대로이고,
     기록(scenario_replay.yaml)으로 다시 돌리면 같다."""
