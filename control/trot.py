@@ -12,6 +12,7 @@ ONNX 정책과 같은 인터페이스(reset/act)를 따르므로 runner에서 �
 import numpy as np
 
 from .foothold import FootholdPlanner
+from .stuck_recovery import StuckRecovery
 
 # 대각 다리 쌍: FL+RR, FR+RL
 PHASE_OFFSET = np.array([0.0, 0.5, 0.5, 0.0])
@@ -59,6 +60,9 @@ class TrotController:
         # 0 / null이면 끔 (상한은 1.0 m/s만)
         vc = cfg.get("velocity_cap", 1.5 if pcfg else None)
         self.v_cap = float(vc) if vc else None
+        # 멈춤 복구 (control/stuck_recovery.py): 지형 인지를 켜면 기본으로 켜진다. stuck_recovery: false면 끔
+        sr = pcfg.get("stuck_recovery", {}) if pcfg else False
+        self.unstuck = StuckRecovery(sr) if sr is not False and sr is not None and sr != 0 else None
         self.planner = FootholdPlanner(pcfg.get("foothold"))
         self.plan_until = pcfg.get("plan_until", 0.7)       # 공중 단계 중 이 비율까지만 디딜 곳을 다시 고른다
         self.max_rel = pcfg.get("max_step_height", 0.10)    # 몸통 기준 지면 높이 차 한계 (다리 길이)
@@ -81,6 +85,8 @@ class TrotController:
         self.extra = np.zeros(4)
         self.footholds = [None] * 4        # 마지막으로 고른 디딜 곳 (기록/화면용)
         self.nominal = np.full((4, 2), np.nan)   # 지형을 모를 때 디딜 위치 (화면용)
+        if getattr(self, "unstuck", None) is not None:
+            self.unstuck.reset()
 
     def act(self, ctx):
         """StepContext -> action (인터페이스 규약). 위상과 명령은 ctx.clock에서 읽는다."""
@@ -109,12 +115,17 @@ class TrotController:
     def joint_targets(self, dt, clock, roll, pitch, yaw, meas_vx, meas_wz, terrain=None, est=None):
         cmd_f, period = clock.cmd_f, clock.period
         self.meas_f += 0.1 * (np.array([meas_vx, meas_wz]) - self.meas_f)
+        pose = terrain.pose(est) if terrain is not None else None
+        cmd_vx, h_off = cmd_f[0], 0.0
+        if pose is not None and self.unstuck is not None:     # 멈춤 복구: 뒷걸음, 방위 틀기
+            R, p = pose
+            cmd_vx, h_off = self.unstuck.update(dt, cmd_f[0], p[:2], float(np.arctan2(R[1, 0], R[0, 0])))
         # 방위: 명령 yaw rate를 적분한 목표 방위와의 오차를 yaw rate 명령에 더한다
         if self.heading_des is None:
             self.heading_des = yaw
         self.heading_des += cmd_f[1] * dt
-        heading_err = (self.heading_des - yaw + np.pi) % (2 * np.pi) - np.pi
-        target = cmd_f + [0.0, self.k_heading * heading_err]
+        heading_err = (self.heading_des + h_off - yaw + np.pi) % (2 * np.pi) - np.pi
+        target = np.array([cmd_vx, cmd_f[1]]) + [0.0, self.k_heading * heading_err]
         # 개루프 보폭은 추종 지연·미끄러짐으로 속도가 모자라므로 측정 오차만큼 보폭을 키운다
         err = target - self.meas_f
         # 와인드업 방지 (조건부 적분): 출력이 이미 한계에 걸린 방향으로는 오차를 더 쌓지 않는다. 쌓으면 로봇이 못 움직이는 동안
@@ -126,12 +137,11 @@ class TrotController:
         self.err_i = np.where(hold, self.err_i, err_i)
         vx, wz = np.clip(target + self.k_vel * err + self.ki_vel * self.err_i, -lim, lim)
         if self.v_cap is not None:
-            top = abs(cmd_f[0]) * self.v_cap + 0.05
+            top = abs(cmd_vx) * self.v_cap + 0.05
             vx = float(np.clip(vx, -top, top))
         moving = clock.moving
 
         if terrain is not None:
-            pose = terrain.pose(est)
             feet = terrain.feet_world(est)
             if self.h is None:                    # 처음: 서 있는 발의 접촉점 높이
                 self.h = feet[:, 2] - terrain.kin.r

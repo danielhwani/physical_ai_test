@@ -892,6 +892,9 @@ def run(args):
     if guard is not None:                     # 차 감시 (로봇 쪽): 선 횟수, 기다린 시간, 서고 다시 걸은 시각 (점 수)
         mop["guard_holds"], mop["guard_hold_s"] = guard.holds, round(guard.hold_s, 2)
         mop["guard_events"] = guard.events
+    unstuck = getattr(getattr(sim.controller, "ctrl", None), "unstuck", None) if sim.remote is None else None
+    if unstuck is not None:                   # 멈춤 복구 (로봇 쪽): 멈춘 횟수, 극복, 포기, (시각, 종류, odom x, y)
+        mop.update(unstuck.mop())
     if sim.drone is not None:
         mop.update(sim.drone.mop())
     if fleet is not None:                     # 차 프로세스를 끝내고 (마지막 자국과 궤적 끝을 보낸다) 결과를 MOP에
