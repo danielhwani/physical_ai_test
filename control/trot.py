@@ -54,6 +54,11 @@ class TrotController:
         self.abd = SIDE * leg["abduction_offset"]                          # 고관절 옆 간격 (다리별 부호)
         self.side_y = self.hip_xy[:, 1] + self.abd                         # 발의 몸통 y
         pcfg = cfg.get("perception") or {}
+        # 걸음 속도 상한 = 명령 x velocity_cap + 0.05 m/s. 몸이 막혀 못 나가면 속도 되먹임이 보폭을 키워 (명령 0.25 m/s에 1 m/s까지)
+        # 다리가 닿지 못할 먼 목표를 주었다 (README "보행기가 자국을 넘게"). 기본: 지형 인지를 켜면 1.5, 끄면 없음 (평지 결과 그대로).
+        # 0 / null이면 끔 (상한은 1.0 m/s만)
+        vc = cfg.get("velocity_cap", 1.5 if pcfg else None)
+        self.v_cap = float(vc) if vc else None
         self.planner = FootholdPlanner(pcfg.get("foothold"))
         self.plan_until = pcfg.get("plan_until", 0.7)       # 공중 단계 중 이 비율까지만 디딜 곳을 다시 고른다
         self.max_rel = pcfg.get("max_step_height", 0.10)    # 몸통 기준 지면 높이 차 한계 (다리 길이)
@@ -120,6 +125,9 @@ class TrotController:
         hold = (np.abs(raw) > lim) & (np.sign(err) == np.sign(raw))
         self.err_i = np.where(hold, self.err_i, err_i)
         vx, wz = np.clip(target + self.k_vel * err + self.ki_vel * self.err_i, -lim, lim)
+        if self.v_cap is not None:
+            top = abs(cmd_f[0]) * self.v_cap + 0.05
+            vx = float(np.clip(vx, -top, top))
         moving = clock.moving
 
         if terrain is not None:
