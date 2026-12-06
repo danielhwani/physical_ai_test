@@ -60,9 +60,10 @@ class TrotController:
         # 0 / null이면 끔 (상한은 1.0 m/s만)
         vc = cfg.get("velocity_cap", 1.5 if pcfg else None)
         self.v_cap = float(vc) if vc else None
-        # 멈춤 복구 (control/stuck_recovery.py): 지형 인지를 켜면 기본으로 켜진다. stuck_recovery: false면 끔
-        sr = pcfg.get("stuck_recovery", {}) if pcfg else False
-        self.unstuck = StuckRecovery(sr) if sr is not False and sr is not None and sr != 0 else None
+        # 멈춤 복구 (control/stuck_recovery.py, 선택): perception.stuck_recovery: {} (또는 true, 설정 dict)면 켠다. 기본 끔:
+        # 자국 건너기 시험대 120번에서 켜도 나아지지 않았다 (116 vs 117, README "멈춤 복구")
+        sr = pcfg.get("stuck_recovery") if pcfg else None
+        self.unstuck = StuckRecovery(sr) if sr is True or isinstance(sr, dict) else None
         self.planner = FootholdPlanner(pcfg.get("foothold"))
         self.plan_until = pcfg.get("plan_until", 0.7)       # 공중 단계 중 이 비율까지만 디딜 곳을 다시 고른다
         self.max_rel = pcfg.get("max_step_height", 0.10)    # 몸통 기준 지면 높이 차 한계 (다리 길이)

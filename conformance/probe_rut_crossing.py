@@ -24,7 +24,6 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from control.stuck_recovery import DEFAULTS as UNSTUCK  # noqa: E402
 
 RUT_X = (2.2, 3.8, 5.4, 7.0)
 WIDTH = 0.25
@@ -44,7 +43,7 @@ def scenario(depth, vx, angle_deg, t0, sets=()):
            "controller": {"type": "trot", "period": 0.36, "swing_height": 0.08, "stand_height": 0.27,
                           "velocity_feedback": 2.0, "velocity_integral": 2.0, "velocity_cap": 1.5,   # 지형 인지 기본값. 끄기: --set controller.velocity_cap=0
                           "perception": {"sensor": "front_lidar", "foothold": None,    # foothold: None이면 --set으로 새 키를 넣을 수 있다
-                                         "stuck_recovery": dict(UNSTUCK)}},             # 끄기: --set controller.perception.stuck_recovery=false
+                                         "stuck_recovery": None}},   # 켜기: --set controller.perception.stuck_recovery={} (또는 .window=2.0 같은 값)
            "events": [{"t": t0, "action": "set_command", "vx": vx, "yaw_rate": 0.0}]}
     return apply_overrides(scn, list(sets))
 

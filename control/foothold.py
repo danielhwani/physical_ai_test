@@ -44,7 +44,9 @@ class FootholdPlanner:
         if not np.isfinite(c):
             return np.nan, self.unknown_cost
         inner = w[1:4, 1:4]
-        e1 = np.nanmax(np.abs(inner - c)) if np.isfinite(inner).sum() > 1 else 0.0
+        # 바로 옆 칸: 가장 높은 칸 - 가장 낮은 칸. 가운데와의 차이만 보면 벽에 걸친 칸 (지도 칸 4 cm에 벽 위·아래가 섞여 중간 높이)이
+        # 양쪽과 1.5 cm씩만 달라 deadband에 묻혀 평평한 자리로 보였다 (3 cm 자국에서 발이 그 칸 높이로 내려 바닥 위에 뜸, README)
+        e1 = float(np.nanmax(inner) - np.nanmin(inner)) if np.isfinite(inner).sum() > 1 else 0.0
         e2 = np.nanmax(np.abs(w - c)) if np.isfinite(w).sum() > 1 else 0.0
         known = np.isfinite(inner).mean()
         cost = self.w_edge1 * max(0.0, e1 - self.deadband) + self.w_edge2 * max(0.0, e2 - self.deadband)
