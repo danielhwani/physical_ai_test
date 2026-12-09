@@ -40,6 +40,9 @@ class ControllerNode:
         """controller_cfg: 시나리오의 controller 절 (트롯). policy: 정책 카드 경로 (ONNX).
         lidar_defs: specs/go2_sensors.yaml의 lidars (장착 보정값). 트롯의 perception.sensor가 있을 때 필요."""
         self.terrain, self.sensor, self.guard = None, None, None
+        # 새로 디딘 발 높이를 디딘 다른 발과의 지도 높이 차로 잇는다 (무른 흙 표류 막기. 지형 인지 트롯, perception.height_fix: false면 끔)
+        self.height_fix = False
+        self.height_fix_flat = 0.035
         if policy:
             card = load_card(policy)
             self.iface = ControlInterface(spec, card)
@@ -55,6 +58,12 @@ class ControllerNode:
             pcfg = controller_cfg.get("perception")
             if pcfg:
                 self._make_terrain(spec, lidar_defs, pcfg["sensor"], pcfg.get("map"))
+                self.height_fix = pcfg.get("height_fix", True)
+                # 높이 잇기에 쓰는 지도 칸: 주변 3x3 높이 범위가 이 안일 때만. 2 cm로 하면 요철 (±1.5 cm, two_cars_cross 출발 구간)에서
+                # 거의 못 써 무른 흙 표류가 다시 쌓였다. 자국 벽 (3~5 cm 꺾임)은 빼려는 값
+                self.height_fix_flat = pcfg.get("height_fix_flat", 0.035)
+                if self.height_fix:                  # 높이 잇기의 기준: 출발 발밑을 지도에 채운다
+                    self.terrain.seed_footprint, self.terrain.seeded = True, False
                 if pcfg.get("vehicle_guard"):    # 차 감시: 앞쪽 길 양옆에 키 큰 물체가 보이면 서서 기다린다 (control/vehicle_guard.py)
                     tp = self.terrain
                     self.guard = VehicleGuard(pcfg["vehicle_guard"], tp.R_mount, tp.p_mount, tp.body_box)
@@ -119,6 +128,13 @@ class ControllerNode:
             h_ref = float(self.terrain.pose(self.est)[1][2] - (t["base_height_ref"] if t else 0.30))
         return {"t": self.last_t, "res": m.res, "cells": np.column_stack([xy, m.h[rows, cols]]),
                 "h_ref": h_ref, "legs": legs}
+
+    def _map_height_xy(self, xy):
+        """그 자리 지도 높이 (주변 3x3 칸이 평평할 때만, 아니면 NaN). 추정기의 높이 잇기용."""
+        w = self.terrain.map.window(xy, 1)
+        if np.isfinite(w).sum() < 6 or np.nanmax(w) - np.nanmin(w) > self.height_fix_flat:
+            return np.nan
+        return float(np.nanmean(w))
 
     def on_scan(self, name, t, points):
         """LiDAR 점군 (센서 좌표, (N, 3)). 다음 제어 주기에 지도에 넣는다."""
@@ -187,6 +203,10 @@ class ControllerNode:
         if self.recovery is None:
             self.clock.update(dt)
         est = self.est = self.estimator.update(ls)
+        if self.terrain is not None and self.height_fix:
+            self.terrain.seed_under_robot(est)
+        if self.terrain is not None and self.height_fix and self.estimator.new_contacts:
+            est.pos[2] += self.estimator.relink_new_contacts(t, self.terrain.feet_world(est)[:, :2], self._map_height_xy)   # 무른 흙: 높이 추정 표류 막기
         if self.terrain is not None:
             self.pose_hist[t] = self.terrain.update(est)
             self._integrate_scans(t, self.iface.control_dt)

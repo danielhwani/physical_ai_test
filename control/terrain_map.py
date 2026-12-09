@@ -105,11 +105,31 @@ class TerrainPerception:
         self.p_mount = np.asarray(lidar_def["pos"], dtype=float)
         self.map_cfg = {k: cfg[k] for k in ("half", "res") if k in cfg}
         self.body_box = np.array(cfg.get("body_box", [0.36, 0.2]))  # 몸통 좌표 |x|, |y| 안의 점은 자기 몸으로 보고 버린다
+        self.seed_footprint = cfg.get("seed_footprint", False)     # 출발 발밑 채우기 (지형 인지 트롯은 노드가 켠다)
+        self.contact_offset = cfg.get("contact_offset", -0.010)
         self.reset()
 
     def reset(self):
         self.map = ElevationMap(**self.map_cfg)
         self.scans_used = 0
+        self.seeded = not self.seed_footprint
+
+    def seed_under_robot(self, est):
+        """처음 한 번: 출발 때 서 있는 발밑 (앞쪽 LiDAR가 못 보는 곳)을 네 발 접촉 높이로 채운다 (출발은 평평한 땅이라고 본다).
+        안 채우면 무른 흙에서 거의 못 나아가는 동안 뒷발이 늘 빈 칸을 디뎌, 추정기의 높이 잇기 (estimator.relink_new_contacts)가
+        기준을 못 잡았다. contact_offset: 단단한 땅에서 잰 (접촉점 높이 - LiDAR 지도 높이) = -10 mm를 맞춘다."""
+        if self.seeded or not est.contacts.any():
+            return
+        R, p = self.pose(est)
+        feet = self.feet_world(est)
+        z = float(np.mean(feet[:, 2])) - self.kin.r - self.contact_offset
+        lo, hi = feet[:, :2].min(0) - 0.08, feet[:, :2].max(0) + 0.08
+        res = self.map.res
+        xs = np.arange(lo[0], hi[0] + 1e-9, res / 2)
+        ys = np.arange(lo[1], hi[1] + 1e-9, res / 2)
+        gx, gy = np.meshgrid(xs, ys)
+        self.map.add_points(np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, z)]))
+        self.seeded = True
 
     def pose(self, est):
         """지도용 몸통 자세 (R, p) = 추정 자세와 odom 위치."""

@@ -62,6 +62,11 @@ class LegOdometryEstimator:
         self.foot_z = {}                        # 디딘 발: 닿은 순간 접촉점의 odom 높이
         self.ground_z = 0.0                     # 마지막으로 안 지면 높이 (디딘 접촉점 평균, odom)
         self.reanchor = False                   # 상태 공백 뒤: 새로 디딘 발을 공백 전 지면 높이에 맞춘다
+        self.new_contacts = []                  # 이번 주기에 새로 디딘 발
+        self.rel_z = {}
+        self.touchdowns = {}                    # 발마다 마지막으로 디딘 (시각, odom xy, 접촉점 높이)
+        self.height_fixes = 0                   # 지도 높이 맞추기 횟수, 옮긴 높이 합 (기록용)
+        self.height_fix_sum = 0.0
 
     def restart_after_gap(self):
         """로봇 상태가 한동안 오지 않았을 때 (링크 두절). 그 사이 움직임은 모르므로 제자리에 있었다고 보고 속도 0에서 다시 시작한다.
@@ -83,7 +88,7 @@ class LegOdometryEstimator:
         gyro = np.asarray(imu["gyro"], dtype=float)
         q, dq = np.asarray(ls["q"], dtype=float), np.asarray(ls["dq"], dtype=float)
         contacts = np.asarray(ls["foot_force"]) > self.contact_force
-        rel_z = {}                                             # 디딘 발: 몸통 -> 접촉점 높이 (월드 방향)
+        rel_z = self.rel_z = {}                                # 디딘 발: 몸통 -> 접촉점 높이 (월드 방향)
         if contacts.any():
             est = []
             down = -self.kin.r * R[2, :]                       # 발 중심 -> 접촉점 (몸통 좌표): -r * (월드 z를 몸통 좌표로)
@@ -99,11 +104,55 @@ class LegOdometryEstimator:
         for i in [i for i in self.foot_z if i not in rel_z]:   # 뗀 발은 잊는다
             del self.foot_z[i]
         if rel_z:
+            self.new_contacts = [i for i in rel_z if i not in self.foot_z]
             for i, rz in rel_z.items():                        # 새로 디딘 발: 지금 추정 높이로 접촉점 높이를 정한다
                 self.foot_z.setdefault(i, self.ground_z if self.reanchor else self.pos[2] + rz)
             self.reanchor = False
             self.pos[2] = float(np.mean([self.foot_z[i] - rz for i, rz in rel_z.items()]))
             self.ground_z = float(np.mean([self.foot_z[i] for i in rel_z]))
+        else:
+            self.new_contacts = []
         self.last_t = ls["t"]
         return Estimate(quat_wxyz=qw, R=R, roll=roll, pitch=pitch, yaw=yaw, gyro=gyro, v_body=self.v.copy(),
                         wz_world=float((R @ gyro)[2]), contacts=contacts, pos=self.pos.copy(), q=q, dq=dq)
+
+    def relink_new_contacts(self, t, feet_xy, height_xy, gain=1.0, memory_s=1.0):
+        """새로 디딘 발의 접촉점 높이를, 최근 디딘 다른 발들과의 높이 차를 관절 대신 LiDAR 지도의 두 자리 높이 차로 (gain만큼) 정한다.
+
+        무른 흙에서는 디딘 뒤 발이 더 빠지고 몸도 같이 내려가는데, 다리 길이는 그대로라 추정은 그걸 모른다. 그래서 관절로 재면
+        새 발이 빠진 깊이만큼 높은 곳 (계단)에 디딘 것처럼 보이고, 걸음마다 쌓여 추정이 올라갔다 (보통 흙 2 cm, 14초에 +1 m.
+        지도가 계단처럼 솟아 보행기가 멈췄다). 지도로 보면 두 자리는 같은 흙 표면 (평지)이다.
+        - 지도의 절대 높이에 맞추면 안 된다: 지도도 같은 추정 높이로 쌓여 함께 틀어진다 (맞춰 봤으나 효과 없음). 두 자리 높이의 차는
+          비슷한 때 스캔한 것이라 지도 전체가 틀어져도 거의 맞고, 단단한 땅에서 본 일정한 치우침 (접촉점이 지도보다 10 mm 낮음)도 지워진다.
+        - 기준은 각 발이 마지막으로 디딘 순간의 자리와 높이 (memory_s 안). 무른 흙에서는 새 발이 디딜 때 반대쪽 발이 이미 들린
+          일이 많고, 디딘 순간은 빠지기 전 흙 표면이라 기준으로도 낫다.
+        - gain < 1: 지도 잡음 (칸마다 몇 mm)이 걸음마다 쌓이지 않게 관절 값과 섞는다.
+        feet_xy: (4, 2) 지금 발 자리 (odom). height_xy(xy) -> 그 자리 지도 높이 (평평하지 않거나 모르면 NaN)."""
+        moved = 0.0
+        for i in self.new_contacts:
+            if i not in self.foot_z:
+                continue
+            hi = height_xy(feet_xy[i])
+            if np.isfinite(hi):
+                refs = []
+                for j, (tj, xyj, zj) in self.touchdowns.items():
+                    if j != i and t - tj <= memory_s:
+                        hj = height_xy(xyj)
+                        if np.isfinite(hj):
+                            refs.append(zj + hi - hj)
+                if refs:
+                    d = gain * (float(np.mean(refs)) - self.foot_z[i])
+                    self.foot_z[i] += d
+                    moved += d
+        for i in self.new_contacts:
+            if i in self.foot_z:
+                self.touchdowns[i] = (t, np.array(feet_xy[i], float), self.foot_z[i])
+        if moved == 0.0:
+            return 0.0
+        old = self.pos[2]
+        self.pos[2] = float(np.mean([self.foot_z[i] - rz for i, rz in self.rel_z.items()]))
+        self.ground_z = float(np.mean([self.foot_z[i] for i in self.rel_z]))
+        self.height_fixes += 1
+        self.height_fix_sum += self.pos[2] - old
+        return self.pos[2] - old
+
