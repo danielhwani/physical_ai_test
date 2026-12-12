@@ -13,6 +13,8 @@
    끄면(plow_ratio 0) 저항 없이 더 멀리 간다. 단단한 흙은 발이 반지름보다 얕게 빠져 위에 덮인 흙이 없으므로 위쪽 저항이 거의 0이다
 8. 지역마다 다른 흙: 겹치면 나중 지역, 경계 포함, 같은 흙은 합침, 개수 상한. 진흙 띠(soil_strip)에서 띠 안 디딤이 더 깊고,
    받침판 마찰이 그 흙의 tanφ로 바뀐다
+9. 설피 (foot_soil.shoe): 무른 흙과 진흙에서 신으면 덜 빠지고 쟁기질이 줄어 멀리 간다. 실행 중 벗고 신기 (이벤트 set_shoe,
+   DIS 콘솔 shoe on/off)가 MOP에 남고, 벗으면 다시 깊이 빠진다. 설피 설정 없이 set_shoe를 주면 거절. 설피 구멍은 평평한 원.
 C++ 실시간 코어와 같은 결과인지는 conformance/test_rt_core.py test_foot_soil_matches_runner (lockstep 비트 동일)
 """
 import contextlib
@@ -204,6 +206,71 @@ def test_mud_strip():
     assert sim.data.qpos[0] > 2.0                                   # 띠까지는 간다
     print(f"    진흙 띠: 보통 흙 디딤 {by['firm']['stances']}번 평균 {100 * by['firm']['sink_mean_m']:.1f} cm, "
           f"진흙 {by['mud_strip']['stances']}번 {100 * by['mud_strip']['sink_mean_m']:.1f} cm, 전진 {sim.data.qpos[0]:.2f} m")
+
+
+SHOE = {"radius": 0.06, "thickness": 0.01}
+
+
+def test_shoe_on_soft_and_mud():
+    res = {}
+    for preset in ("soft", "mud"):
+        for worn in (None, True):
+            scn = copy.deepcopy(BASE)
+            scn["foot_soil"] = {"preset": preset, **({"shoe": {**SHOE, "worn": worn}} if worn else {})}
+            sim = _run(scn, 8.0)
+            m = sim.foot_soil.mop()
+            res[preset, worn] = (float(sim.data.qpos[0]), m["foot_sink_mean_m"], m["plow_work_j"], float(sim.data.qpos[2]))
+            sim.close()
+    for preset in ("soft", "mud"):
+        bare, shoe = res[preset, None], res[preset, True]
+        assert shoe[1] < 0.35 * bare[1], res                       # 덜 빠진다
+        assert shoe[2] < 0.3 * bare[2], res                        # 쟁기질이 준다
+        assert shoe[0] > 2.5 * bare[0] and shoe[0] > 1.5, res      # 멀리 간다 (단단한 땅 8초 약 2.3 m)
+        assert shoe[3] > 0.22, res                                 # 몸통이 내려앉지 않는다
+    print("    8초 전진 (맨발 -> 설피): " + ", ".join(
+        f"{p} {res[p, None][0]:.2f} -> {res[p, True][0]:.2f} m (침하 {res[p, None][1] * 100:.1f} -> {res[p, True][1] * 100:.1f} cm)"
+        for p in ("soft", "mud")))
+
+
+def test_shoe_take_off_and_put_on():
+    scn = copy.deepcopy(BASE)
+    scn["foot_soil"] = {"preset": "soft", "shoe": {**SHOE, "worn": True}}
+    scn["events"] = scn["events"] + [{"t": 5.0, "action": "set_shoe", "worn": False}, {"t": 8.0, "action": "set_shoe", "worn": True}]
+    seen = {}
+
+    def each(sim):                                                  # 처음 신은 동안 (2~5초)과 벗은 동안 (5~8초)
+        t = sim.data.time
+        if 2.0 <= t < 8.0:
+            seen.setdefault(t < 5.0, []).append(max(sim.foot_soil.zp))
+    sim = _run(scn, 10.0, each)
+    m = sim.foot_soil.mop()
+    assert m["shoe_worn"] is True and m["shoe_events"] == [(5.0, "off"), (8.0, "on")], m
+    assert max(seen[False]) > 2 * max(seen[True]), {k: max(v) for k, v in seen.items()}   # 벗은 동안 더 깊이 빠진다 (False: 벗음)
+    assert any(e["action"] == "set_shoe" for e in sim.event_log), sim.event_log
+    sim.close()
+    bad = copy.deepcopy(BASE)
+    bad["foot_soil"] = {"preset": "soft"}
+    bad["events"] = bad["events"] + [{"t": 2.0, "action": "set_shoe", "worn": True}]
+    try:
+        Simulation(bad).close()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("설피 설정 없이 set_shoe를 받아들였다")
+    print(f"    무른 흙 가장 깊은 침하: 설피 신은 동안 {max(seen[True]) * 100:.1f} cm, 벗은 동안 {max(seen[False]) * 100:.1f} cm")
+
+
+def test_shoe_hole_is_flat_disk():
+    scn = copy.deepcopy(BASE)
+    scn["foot_soil"] = {"preset": "soft", "shoe": {**SHOE, "worn": True}}
+    sim = _run(scn, 4.0)
+    fs = sim.foot_soil
+    x, y, zp = fs.stamps[-1]
+    cells = [(ix, iy, v) for (ix, iy), v in fs.plastic.items()
+             if (ix * 0.01 - x) ** 2 + (iy * 0.01 - y) ** 2 <= (SHOE["radius"] - 0.01) ** 2]
+    assert len(cells) > 30 and all(v >= zp - 1e-9 for *_, v in cells), (zp, len(cells))   # 원 안은 모두 그 깊이 (구는 가장자리가 얕다)
+    sim.close()
+    print(f"    설피 구멍: 반지름 {SHOE['radius'] * 100:.0f} cm 안 칸 {len(cells)}개가 깊이 {zp * 100:.2f} cm 이상")
 
 
 if __name__ == "__main__":

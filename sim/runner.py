@@ -269,6 +269,8 @@ class Simulation:
         self.link_jitter = make_link_jitter(link, self.scn.get("seed", 0))   # 통계적 추가 지연, 손실 (없으면 None: 고정 지연)
         self.command = (0.0, 0.0)     # 운용자 이동 명령 (마지막 값)
         self.events = sorted((dict(e) for e in self.scn.get("events", [])), key=lambda e: e["t"])
+        if any(e["action"] == "set_shoe" for e in self.events) and (self.foot_soil is None or not self.foot_soil.shoe):
+            raise ValueError("set_shoe 이벤트는 foot_soil.shoe (설피 크기)가 있어야 한다")
         self.event_log = []         # 적용된 이벤트 (applied_t 포함). 콘솔 이벤트까지 넣어 다시 실행할 수 있는 시나리오를 만든다
         self.last_event = None      # (시각, 설명) 가시화용
         self.next_terrain_commit = 0.0
@@ -315,6 +317,8 @@ class Simulation:
                     self.cosim.set_soil(e["soil"])
                 if self.foot_soil is not None:
                     self.foot_soil.set_base_soil(e["soil"], e.get("preset", "custom"))
+            elif e["action"] == "set_shoe":         # 설피 신기 / 벗기 (foot_soil.shoe)
+                self.foot_soil.set_shoe(e["worn"], self.data.time)
             elif e["action"] == "freeze":
                 self.frozen = True
             elif e["action"] == "stop":
@@ -330,6 +334,8 @@ class Simulation:
                 desc += f" {e.get('entity_type', 'HMMWV')}" + (f" {e['name']}" if e.get("name") else "")
             elif e["action"] == "set_soil":
                 desc += f" {e.get('preset', 'custom')}"
+            elif e["action"] == "set_shoe":
+                desc += " on" if e["worn"] else " off"
             elif e["action"] in ("inject_fault", "clear_fault"):
                 desc += f" {e['fault']}" + (f" {e['duration']:g}s" if e.get("duration") else "")
             self.last_event = (self.data.time, desc)

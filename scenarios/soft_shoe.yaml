@@ -1,0 +1,26 @@
+# 설피 (foot_soil.shoe): 무른 흙 (갓 쌓인 눈, 아주 무른 모래) 위를 설피를 신고 걷다가 8초에 벗고 13초에 다시 신는다
+#   python -m sim.runner scenarios/soft_shoe.yaml --godot        (mj_ros. 발자국: 설피는 지름 12 cm 평평한 원, 맨발은 깊은 작은 구멍)
+#   python -m sim.runner scenarios/soft_shoe.yaml                # 화면 없이 (lockstep). 끝에 MOP shoe_worn, shoe_events
+# 맨발이면 발이 6 cm쯤 빠지고 흙 속에서 발을 앞으로 옮기는 저항 (쟁기질) 때문에 거의 못 나아간다 (README "설피").
+# 콘솔로 신고 벗기: --dis-port 3000으로 띄우고 python -m dis_console.console 127.0.0.1:3000 에서 shoe off / shoe on
+name: soft_shoe
+duration: 20.0
+seed: 0
+terrain:
+  size: [10.0, 10.0]
+  resolution: 0.05
+  z_range: [-0.2, 0.4]
+  patches: []
+controller:
+  type: trot
+  period: 0.36
+  swing_height: 0.07
+  stand_height: 0.27
+  perception: null
+foot_soil:
+  preset: soft
+  shoe: {radius: 0.06, thickness: 0.01, worn: true}
+events:
+  - {t: 1.0, action: set_command, vx: 0.3, yaw_rate: 0.0}
+  - {t: 8.0, action: set_shoe, worn: false}
+  - {t: 13.0, action: set_shoe, worn: true}

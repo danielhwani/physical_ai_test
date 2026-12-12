@@ -48,6 +48,7 @@ HELP = """명령 (좌표는 세계 좌표 m: 원점 = 로봇 출발점, +x = 처
   remove <차 이름>                별도 프로세스 차 퇴장 (제동하고 숨김)
   drone on / drone off           촬영 드론 등장 / 퇴장 (시나리오 drone)
   soil <hard|firm|soft|mud>      흙 상태 (Chrono SCM, 무른 흙 foot_soil이면 로봇 발의 기본 흙도. 지역 흙은 그대로)
+  shoe on / shoe off             로봇 설피 신기 / 벗기 (시나리오 foot_soil.shoe가 있을 때, @T 가능)
   freeze / resume                일시정지 / 재개 (freeze는 @T 가능)
   end                            시험 종료 (기록·MOP 저장, @T 가능)
   release / take                 제어권 내놓기 (관찰 콘솔이 됨) / 다시 받기
@@ -384,6 +385,10 @@ def parse_command(line, pose=None, now=None):
         body, kind = {"entity_type": "HMMWV"}, P.REMOVE_ENTITY
     elif op == "soil":
         body, kind = {"preset": a[0]}, P.SET_SOIL
+    elif op == "shoe":
+        if not a or a[0] not in ("on", "off"):
+            raise ValueError("shoe on 또는 shoe off")
+        body, kind = {"worn": a[0] == "on"}, P.SET_SHOE
     elif op in ("freeze", "resume", "end"):
         body, kind = {}, {"freeze": P.FREEZE, "resume": P.RESUME, "end": P.STOP}[op]
     elif op == "ahead":
