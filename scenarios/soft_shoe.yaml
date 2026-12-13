@@ -3,7 +3,8 @@
 #   python -m sim.runner scenarios/soft_shoe.yaml                # 화면 없이 (lockstep). 끝에 MOP shoe_worn, shoe_events
 # 맨발이면 발이 6 cm쯤 빠지고 흙 속에서 발을 앞으로 옮기는 저항 (쟁기질) 때문에 거의 못 나아간다 (README "설피").
 # 로봇은 LiDAR 흙 표면과 다리로 잰 발바닥의 차로 빠진 깊이를 재서, 3 cm를 넘으면 "무른 흙" 경고를 낸다 (벗은 8~13초).
-# 경고는 Godot·RViz 화면 글자, DIS 콘솔 보고, MOP soil_alerts에 나온다.
+# 경고는 Godot·RViz 화면 글자, DIS 콘솔 보고, MOP soil_alerts에 나온다. 경고가 켜지면 로봇은 서서 기다리고 (soil_hold_events),
+# 운용자가 설피를 신긴 뒤 이동 명령을 다시 보내면 (13.5초) 걷는다 (맨발로 버둥대며 걸으면 넘어질 수 있다).
 # 콘솔로 신고 벗기: --dis-port 3000으로 띄우고 python -m dis_console.console 127.0.0.1:3000 에서 shoe off / shoe on
 name: soft_shoe
 duration: 20.0
@@ -26,3 +27,4 @@ events:
   - {t: 1.0, action: set_command, vx: 0.3, yaw_rate: 0.0}
   - {t: 8.0, action: set_shoe, worn: false}
   - {t: 13.0, action: set_shoe, worn: true}
+  - {t: 13.5, action: set_command, vx: 0.3, yaw_rate: 0.0}   # 운용자: "설피 신겼다, 다시 가라"

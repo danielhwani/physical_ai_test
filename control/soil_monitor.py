@@ -7,6 +7,13 @@
   - 발바닥: 디딘 발 접촉점의 몸통 기준 높이 평균 (다리 기구학, 추정기의 rel_z).
   - 빠진 깊이 = 흙 표면 - 발바닥 - offset. offset: 단단한 땅에서 잰 치우침 (접촉점이 LiDAR 땅보다 10 mm 낮다).
   - window 초 동안의 값 중앙값이 on을 넘으면 경고 켜짐, off 아래로 내려가면 꺼짐 (켜고 끄는 기준을 달리해 깜빡이지 않게).
+  - 멈춰 서기 (hold, 기본 켬): 경고가 켜지면 서서 기다린다 (맨발로 깊은 진흙을 버둥대며 걸으면 작은 시간 차이가 커져 넘어졌다,
+    README "설피"). 운용자가 대응하고 (설피 신기 등) 이동 명령을 다시 보내면 걷는다. 그 뒤 grace_s 동안은 경고가 켜져 있어도
+    멈추지 않는다 (깊은 구멍에서 걸어 나올 시간). 그 뒤에도 경고가 켜져 있고 빠진 깊이가 trend_s 동안 trend_drop만큼 줄지 않으면
+    다시 멈춘다 (설피 없이 가라고 한 경우). 설피를 신고 구멍에서 나오는 중이면 깊이가 줄어 멈추지 않는다 (서 있던 6초 동안 9 cm까지
+    빠지면 5초로는 다 못 나와 설피를 신겼는데도 다시 멈췄다).
+    로봇은 설피를 신었는지 모른다: 운용자의 새 명령을 "확인했다, 가라"로 받는다. 서 있는 동안 경고가 스스로 꺼지면 (덜 빠짐)
+    저절로 다시 걷는다 (go_clear). 맨발이면 서 있는 동안 더 빠져 꺼지지 않는다.
 걸을 때 앞쪽 땅은 아직 안 밟은 흙이고 발은 이미 빠진 흙이라 그 차가 침하다. 서 있을 때도 같다.
 MuJoCo, 시뮬레이터를 import하지 않는다.
 """
@@ -15,12 +22,14 @@ from collections import deque
 import numpy as np
 
 DEFAULTS = {"x0": 0.35, "x1": 0.8, "half_width": 0.25, "min_points": 15, "max_spread": 0.025, "offset": 0.010,
-            "window": 2.0, "on": 0.03, "off": 0.02, "scan_age": 0.15}
+            "window": 2.0, "on": 0.03, "off": 0.02, "scan_age": 0.15, "hold": True, "grace_s": 5.0,
+            "trend_s": 2.0, "trend_drop": 0.005}
 
 
 class SoilMonitor:
     def __init__(self, cfg, R_mount, p_mount):
         c = dict(DEFAULTS, **(cfg if isinstance(cfg, dict) else {}))
+        self.hold_on = bool(c.pop("hold"))
         self.c = {k: float(v) for k, v in c.items()}
         self.R_mount, self.p_mount = R_mount, p_mount
         self.reset()
@@ -33,6 +42,12 @@ class SoilMonitor:
         self.events = []               # (시각, "soft" | "clear", 빠진 깊이 cm)
         self.sink_max = 0.0
         self.sink_sum, self.sink_n = 0.0, 0
+        self.holding = False           # 멈춰 서 있나
+        self.hold_seq = None           # 멈출 때의 운용자 명령 횟수 (바뀌면 다시 걷는다)
+        self.grace_until = -1.0        # 이 시각까지는 다시 멈추지 않는다
+        self.holds, self.hold_s = 0, 0.0
+        self.hold_events = []          # (시각, "hold" | "go", 빠진 깊이 cm)
+        self.sink_hist = deque()       # (시각, window 중앙값): 줄어드는 중인지
 
     def add_scan(self, ts, points, R_base):
         """센서 좌표 점군 (N, 3) + 스캔 시각의 추정 자세 (방향만 쓴다: IMU 자세)."""
@@ -62,6 +77,9 @@ class SoilMonitor:
             self.samples.popleft()
         if len(self.samples) >= 5:
             self.sink = float(np.median([s for _, s in self.samples]))
+            self.sink_hist.append((t, self.sink))
+            while self.sink_hist and self.sink_hist[0][0] < t - 2 * c["trend_s"]:
+                self.sink_hist.popleft()
             self.sink_max = max(self.sink_max, self.sink)
             self.sink_sum += self.sink
             self.sink_n += 1
@@ -73,11 +91,37 @@ class SoilMonitor:
                 self.events.append((round(t, 2), "clear", round(self.sink * 100, 1)))
         return self.alert
 
+    def hold(self, t, dt, op_seq):
+        """이번 제어 주기에 서서 기다려야 하면 True. op_seq: 지금까지 받은 운용자 이동 명령 횟수."""
+        if not self.hold_on:
+            return False
+        cm = None if self.sink is None else round(self.sink * 100, 1)
+        if self.holding and (op_seq != self.hold_seq or not self.alert):
+            # 운용자가 새 명령을 주거나, 서 있는 동안 경고가 꺼지면 (덜 빠짐: 위험이 사라짐) 걷는다 (grace_s 동안 다시 멈추지 않음)
+            self.holding = False
+            self.grace_until = t + self.c["grace_s"]
+            self.hold_events.append((round(t, 2), "go" if op_seq != self.hold_seq else "go_clear", cm))
+        elif not self.holding and self.alert and t >= self.grace_until and not self._improving(t):
+            self.holding, self.hold_seq = True, op_seq
+            self.holds += 1
+            self.hold_events.append((round(t, 2), "hold", cm))
+        if self.holding:
+            self.hold_s += dt
+        return self.holding
+
+    def _improving(self, t):
+        """빠진 깊이가 trend_s 동안 trend_drop 넘게 줄었나 (구멍에서 나오는 중). 기록이 모자라면 False."""
+        c = self.c
+        old = [s for ts, s in self.sink_hist if ts <= t - c["trend_s"]]
+        return bool(old) and self.sink is not None and old[-1] - self.sink > c["trend_drop"]
+
     def status(self):
-        """상태 보고용: 빠진 깊이 (cm, 모르면 None), 경고."""
-        return {"sink_cm": None if self.sink is None else round(self.sink * 100, 1), "alert": self.alert}
+        """상태 보고용: 빠진 깊이 (cm, 모르면 None), 경고, 멈춰 서 있나."""
+        return {"sink_cm": None if self.sink is None else round(self.sink * 100, 1), "alert": self.alert,
+                "holding": self.holding}
 
     def mop(self):
         return {"soil_sink_est_mean_m": round(self.sink_sum / self.sink_n, 4) if self.sink_n else None,
                 "soil_sink_est_max_m": round(self.sink_max, 4) if self.sink_n else None,
-                "soil_alerts": self.events}
+                "soil_alerts": self.events, "soil_holds": self.holds, "soil_hold_s": round(self.hold_s, 2),
+                "soil_hold_events": self.hold_events}

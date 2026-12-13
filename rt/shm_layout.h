@@ -9,7 +9,7 @@
 namespace rtshm {
 
 constexpr uint32_t MAGIC = 0x47324F52;   // "RO2G"
-constexpr uint32_t VERSION = 14;
+constexpr uint32_t VERSION = 15;
 constexpr int NJ = 12;
 constexpr int NQ = 19, NV = 18;           // Go2 (자유 관절 + 12)
 constexpr int NOISE_DIM = 36;             // sensors/proprio.py ProprioSensors.NOISE_DIM
@@ -129,7 +129,7 @@ struct TruthEntry {                       // 코어 -> 관리 프로세스 (판�
   double sink_by[MAX_SOILS];              // 흙별 끝난 디딤의 침하 합, 수
   uint64_t n_by[MAX_SOILS];
   uint64_t soil_seq;                      // 이 스텝이 쓴 흙 바꾸기 판 (SoilUpdate.seq)
-  uint32_t shoe_worn, pad2;               // 이 스텝에 설피를 신었나
+  uint32_t shoe_worn, pad2;               // 설피: 비트 4 신으라는 상태, 비트 0~3 발마다 실제로 신었나 (다음 디딤부터 바뀐다)
   double body_xpos[NBODY_MAX * 3];        // 바디 위치·자세 (스텝 직후 값, 센서 렌더러가 쓴다)
   double body_xquat[NBODY_MAX * 4];       // w, x, y, z
 };

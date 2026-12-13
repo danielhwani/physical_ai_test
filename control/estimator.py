@@ -156,3 +156,13 @@ class LegOdometryEstimator:
         self.height_fix_sum += self.pos[2] - old
         return self.pos[2] - old
 
+    def shift_height(self, d):
+        """높이 추정 전체 (몸통, 기억한 발, 지면)를 d만큼 옮긴다. 무른 흙에서 서 있는 동안 발이 더 빠진 만큼 (control/soil_monitor.py가
+        LiDAR 흙 표면과 다리로 잰 침하의 증가)을 내린다: 서 있으면 새 디딤이 없어 relink_new_contacts가 못 잡는다
+        (6초 동안 9 cm 빠진 채 다시 걸으면 지도·디딜 곳 높이가 그만큼 어긋나 몸이 숙여지다 넘어졌다)."""
+        self.pos[2] += d
+        self.ground_z += d
+        for i in self.foot_z:
+            self.foot_z[i] += d
+        return d
+

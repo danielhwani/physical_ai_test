@@ -180,7 +180,10 @@ class FootSoil:
         self.shoe = None if not sh else {"radius": float(sh.get("radius", 0.06)), "thickness": float(sh.get("thickness", 0.01))}
         if self.shoe and not (self.shoe["radius"] > self.r and self.shoe["thickness"] > 0):
             raise ValueError(f"foot_soil.shoe: radius > 발 반지름 {self.r:.3f} m, thickness > 0 ({sh})")
-        self.worn = bool(self.shoe) and bool(sh.get("worn", True))
+        self.worn = bool(self.shoe) and bool(sh.get("worn", True))   # 신으라는 상태 (이벤트, 콘솔)
+        # 발마다 실제로 신었나: 신기·벗기는 그 발이 다음에 디딜 때부터 (흙 속에 박힌 발에는 신길 수 없다. 박힌 채 원판이 생기면
+        # 덮인 흙을 들어 올리는 저항이 커서 걸어 나오다 넘어졌다, README "설피")
+        self.fworn = [self.worn] * len(self.feet)
         self.shoe_events = []                 # (시각, 신음/벗음)
         # 흙 표면 = MuJoCo 지형 heightfield (코어가 가진 것과 같은 float32 값)
         self.hid, self.tgeom, self.tmocap = sim.hfield_id, sim.terrain_geom, int(sim.terrain_mocap)
@@ -240,9 +243,9 @@ class FootSoil:
         self.worn = bool(worn)
         self.shoe_events.append((None if t is None else round(t, 2), "on" if self.worn else "off"))
 
-    def _tabs(self, sd):
-        """지금 발 (설피 신음 / 맨발)의 지지력 표."""
-        return (sd["f_tab_shoe"], sd["a_tab_shoe"]) if self.worn else (sd["f_tab"], sd["a_tab"])
+    def _tabs(self, sd, i):
+        """발 i (설피 신음 / 맨발)의 지지력 표."""
+        return (sd["f_tab_shoe"], sd["a_tab_shoe"]) if self.fworn[i] else (sd["f_tab"], sd["a_tab"])
 
     def set_base_soil(self, soil, name):
         """기본 흙(지역 밖)을 바꾼다 (DIS 콘솔 soil 명령 -> set_soil 이벤트). 지역 흙은 그대로. 디딤 중인 발도 다음 물리 스텝부터 새 흙.
@@ -335,21 +338,21 @@ class FootSoil:
         out = self.display.copy()
         for i in range(len(self.feet)):
             if self.on[i]:
-                self._stamp_display(self.xy[i][0], self.xy[i][1], self.zp[i], out, self._shoe_r())
+                self._stamp_display(self.xy[i][0], self.xy[i][1], self.zp[i], out, self._shoe_r(i))
         return out
 
-    def _shoe_r(self):
-        return self.shoe["radius"] if self.worn else None
+    def _shoe_r(self, i):
+        return self.shoe["radius"] if self.fworn[i] else None
 
     def add_display_stamp(self, x, y, zp, radius=None):
         self.stamps.append((x, y, zp))
         self._stamp_display(x, y, zp, self.display, radius)
 
-    def _stamp(self, x, y, zp):
+    def _stamp(self, x, y, zp, i):
         """발을 든 자리에 구 모양 구멍을 남긴다."""
         if zp <= 0:
             return
-        R = self._shoe_r()
+        R = self._shoe_r(i)
         self.add_display_stamp(x, y, zp, R)
         r = self.r
         a = R if R is not None else (math.sqrt(max(2 * r * zp - zp * zp, 0.0)) if zp < r else r)
@@ -399,7 +402,7 @@ class FootSoil:
             if self.on[i]:
                 top = self.surface(self.xy[i][0], self.xy[i][1]) - self.zp[i]
                 if fn <= 0 and zc - self.r > top + LIFT_GAP:          # 발을 들었다: 구멍을 남긴다
-                    self._stamp(self.xy[i][0], self.xy[i][1], self.zp[i])
+                    self._stamp(self.xy[i][0], self.xy[i][1], self.zp[i], i)
                     dx, dy = x - self.xy[i][0], y - self.xy[i][1]
                     self.stance_n += 1
                     self.sink_sum += self.zp[i]
@@ -410,13 +413,14 @@ class FootSoil:
                     self.on[i] = False
             if not self.on[i] and fn > 0:                            # 디딤 시작: 받침판이 있던 깊이부터 (구멍 바닥 또는 발이 들어가 있던 깊이)
                 self.on[i] = True
+                self.fworn[i] = self.worn                          # 설피 신기·벗기는 디딜 때부터
                 self.xy[i] = [x, y]
                 self.sidx[i] = self.soil_at(x, y)
                 self.zp[i] = max(self.surface(x, y) - self.top[i], 0.0)
             if self.on[i] and fn > 0:                                # 소성 침하: 지지력보다 세게 누르면 받침판이 내려간다
                 zp, sd = self.zp[i], self.soils[self.sidx[i]]
                 zt = sd["z_tab"]
-                ft, at = self._tabs(sd)
+                ft, at = self._tabs(sd, i)
                 fb = interp(zp, zt, ft) if zp > zt[0] else 0.0
                 if fn > fb:
                     z_eq = interp(fn, ft, zt)
@@ -439,7 +443,8 @@ class FootSoil:
             bottom = zc - self.r
             h = self.surface(x, y) - self._hole(x, y) - bottom      # 흙 표면(구멍 포함) 아래 잠긴 깊이
             sd = self.soils[self.soil_at(x, y)]                     # 지금 지나가는 곳의 흙
-            pc = sd["p_coef_shoe"] if self.worn else sd["p_coef"]
+            fw = self.fworn[i]
+            pc = sd["p_coef_shoe"] if fw else sd["p_coef"]
             if h <= 0 or pc <= 0:
                 continue
             point = np.array([x, y, bottom + 0.5 * min(h, 2 * self.r)])
@@ -456,10 +461,10 @@ class FootSoil:
             for up in (False, True):
                 if up:
                     speed, u0, u1, u2 = v[2], 0.0, 0.0, 1.0
-                    area = shoe_top_area(h, self.shoe["radius"], self.shoe["thickness"]) if self.worn else top_area(h, self.r)
+                    area = shoe_top_area(h, self.shoe["radius"], self.shoe["thickness"]) if fw else top_area(h, self.r)
                 else:
                     speed = vh
-                    area = (shoe_front_area(h, self.r, self.shoe["radius"], self.shoe["thickness"]) if self.worn
+                    area = (shoe_front_area(h, self.r, self.shoe["radius"], self.shoe["thickness"]) if fw
                             else front_area(h, self.r))
                     if speed >= 1e-6:
                         u0, u1, u2 = v[0] / speed, v[1] / speed, 0.0
@@ -529,8 +534,8 @@ class ShoeVisual:
     def stream_poses(self):
         fs, q = self.fs, np.array([0.0, 0.0, 0.0, 1.0])
         out = []
-        for n, g in zip(self.names, fs.feet):
-            if fs.worn:
+        for i, (n, g) in enumerate(zip(self.names, fs.feet)):
+            if fs.fworn[i]:
                 x, y, z = (float(v) for v in fs.sim.data.geom_xpos[g])
                 out.append((n, np.array([x, y, z - fs.r + 0.5 * fs.shoe["thickness"]]), q))
             else:

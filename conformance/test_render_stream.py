@@ -324,6 +324,8 @@ def test_shoe_shown_and_hidden():
         bodies = src.manifest_bodies()
         names = ["shoe_" + n for n in sim.spec["robot"]["feet"]]
         assert [b["name"] for b in bodies] == names and all(b["entity"] == "shoe" for b in bodies), bodies
+        from sim.rt_link import render_source as rt_render_source             # C++ 코어 경로 (sim.rt_link)도 같은 원판을 그린다
+        assert [b["name"] for b in rt_render_source(sim).manifest_bodies()] == names
         assert all((ROOT / b["visuals"][0]["mesh"]).exists() for b in bodies)
         with contextlib.redirect_stdout(io.StringIO()):
             while sim.data.time < 3.0:                          # 신음

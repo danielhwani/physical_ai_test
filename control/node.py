@@ -112,6 +112,8 @@ class ControllerNode:
         if self.soil_monitor is not None:
             self.soil_monitor.reset()
         self.op_cmd = (0.0, 0.0)      # 운용자 명령 (차 감시가 막으면 걸음 시계에는 속도 0을 넣는다)
+        self.op_seq = 0
+        self.sink_ref = None          # 멈춰 선 동안 높이 추정에 반영한 침하 (m)
         self.scan_buf, self.pose_hist = [], {}
 
     def perception_snapshot(self):
@@ -193,6 +195,7 @@ class ControllerNode:
 
     def set_command(self, vx, yaw_rate):
         self.op_cmd = (vx, yaw_rate)
+        self.op_seq += 1                          # 운용자 명령 횟수 (무른 흙에서 멈춘 뒤 다시 걷는 신호)
         self.clock.set_command(vx, yaw_rate)
 
     def step(self, ls):
@@ -205,8 +208,10 @@ class ControllerNode:
             # 지형 인지 보행의 지도·디딜 곳이 그만큼 어긋나 잘 걷지 못했다). 제자리에 있었다고 보고 속도 0에서 다시 시작
             self.estimator.restart_after_gap()
         self.last_t = t
-        if self.guard is not None:                 # 차가 보이면 서서 기다린다 (지난 주기까지 들어온 스캔으로 판단)
-            hold = self.guard.update(t, dt)
+        if self.guard is not None or self.soil_monitor is not None:
+            hold = self.guard is not None and self.guard.update(t, dt)    # 차가 보이면 서서 기다린다 (지난 주기까지 들어온 스캔)
+            if self.soil_monitor is not None:      # 무른 흙 경고: 운용자가 새 명령을 줄 때까지 서서 기다린다
+                hold = self.soil_monitor.hold(t, dt, self.op_seq) or hold
             self.clock.set_command(0.0 if hold else self.op_cmd[0], self.op_cmd[1])
         if self.recovery is None:
             self.clock.update(dt)
@@ -220,6 +225,15 @@ class ControllerNode:
             self._integrate_scans(t, self.iface.control_dt)
         if self.soil_monitor is not None:                # 무른 흙 알아채기: 지난 주기까지 들어온 스캔의 흙 표면 vs 디딘 발바닥
             self.soil_monitor.update(t, self.estimator.rel_z)
+            mon = self.soil_monitor
+            if mon.holding and mon.sink is not None:     # 서 있는 동안 더 빠진 만큼 높이 추정도 내린다 (새 디딤이 없어 못 잡으니)
+                if self.sink_ref is None:
+                    self.sink_ref = mon.sink
+                elif mon.sink > self.sink_ref:
+                    est.pos[2] += self.estimator.shift_height(self.sink_ref - mon.sink)
+                    self.sink_ref = mon.sink
+            else:
+                self.sink_ref = None
         # 관측은 추정값으로 만든다 (MuJoCo 배치 규약의 qpos/qvel 자리에 추정 자세, 측정 각속도, 엔코더 값)
         qpos = np.concatenate([[0.0, 0.0, 0.0], est.quat_wxyz, est.q])
         qvel = np.concatenate([est.R @ est.v_body, est.gyro, est.dq])

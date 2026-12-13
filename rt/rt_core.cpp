@@ -155,7 +155,8 @@ struct FootSoil {
   uint64_t n_by[MAX_SOILS] = {0, 0, 0, 0};
   bool any_plow = false;
   uint64_t soil_seq = 0;                                  // 마지막으로 반영한 흙 바꾸기 판
-  bool worn = false;                                      // 설피를 신었나 (c.shoe가 0이면 늘 false)
+  bool worn = false;                                      // 설피를 신으라는 상태 (c.shoe가 0이면 늘 false)
+  bool fworn[4] = {false, false, false, false};           // 발마다 실제로 신었나: 그 발이 다음에 디딜 때부터 (sim/foot_soil.py fworn)
   uint64_t shoe_seq = 0;                                  // 마지막으로 반영한 설피 신기·벗기 판
   SoilUpdate upd;                                         // 읽는 동안 쓸 임시 칸 (루프 안 할당 없음)
   PlasticMap plastic;
@@ -166,6 +167,7 @@ struct FootSoil {
       : c(cfg_.soil), cfg(cfg_), m(m_), d(d_), shm(shm_), jac(3 * m_->nv), ju(m_->nv), minv(m_->nv) {
     for (int k = 0; k < c.n_soil; k++) any_plow = any_plow || c.p_coef[k] > 0;
     worn = c.shoe && c.shoe_worn;
+    for (int i = 0; i < 4; i++) fworn[i] = worn;
     for (int i = 0; i < 4; i++) {                         // 시작: 받침판을 발 아래 흙 표면에
       const double* p = d->geom_xpos + 3 * cfg.foot_geom[i];
       place(i, p[0], p[1], p[2] - c.r + 0.001);
@@ -233,23 +235,24 @@ struct FootSoil {
   int64_t cell(double v) const { return (int64_t)std::nearbyint(v / c.plastic_cell); }   // Python round (짝수 반올림)
   double hole(double x, double y) const { return plastic.get(cell(x), cell(y)); }
 
-  void stamp(double x, double y, double z) {
+  void stamp(double x, double y, double z, int i) {
     if (z <= 0) return;
-    const double R = worn ? c.shoe_radius : 0.0;           // 설피: 평평한 원 (sim/foot_soil.py _stamp)
+    const bool fw = fworn[i];
+    const double R = fw ? c.shoe_radius : 0.0;             // 설피: 평평한 원 (sim/foot_soil.py _stamp)
     uint64_t h = shm->stamp_head;                          // 화면 발자국 (관리 프로세스가 읽는다)
     shm->stamp[h % STAMP_RING].x = x; shm->stamp[h % STAMP_RING].y = y; shm->stamp[h % STAMP_RING].zp = z;
     shm->stamp[h % STAMP_RING].radius = R;
     barrier();
     shm->stamp_head = h + 1;
     const double r = c.r;
-    double a = worn ? R : (z < r ? std::sqrt(std::max(2 * r * z - z * z, 0.0)) : r);
+    double a = fw ? R : (z < r ? std::sqrt(std::max(2 * r * z - z * z, 0.0)) : r);
     int64_t k = (int64_t)std::ceil(a / c.plastic_cell);
     int64_t ix0 = cell(x), iy0 = cell(y);
     for (int64_t ix = ix0 - k; ix <= ix0 + k; ix++)
       for (int64_t iy = iy0 - k; iy <= iy0 + k; iy++) {
         double dx = (double)ix * c.plastic_cell - x, dy = (double)iy * c.plastic_cell - y;
         double rho2 = dx * dx + dy * dy;
-        if (rho2 <= a * a) plastic.set_max(ix, iy, worn ? z : z - (r - std::sqrt(r * r - rho2)));
+        if (rho2 <= a * a) plastic.set_max(ix, iy, fw ? z : z - (r - std::sqrt(r * r - rho2)));
       }
   }
 
@@ -287,7 +290,7 @@ struct FootSoil {
       if (on[i]) {
         double t = surface(xy[i][0], xy[i][1]) - zp[i];
         if (f <= 0 && zc - c.r > t + c.lift_gap) {        // 발을 들었다: 구멍을 남긴다
-          stamp(xy[i][0], xy[i][1], zp[i]);
+          stamp(xy[i][0], xy[i][1], zp[i], i);
           double dx = x - xy[i][0], dy = y - xy[i][1];
           stance_n++;
           sink_sum += zp[i];
@@ -300,6 +303,7 @@ struct FootSoil {
       }
       if (!on[i] && f > 0) {                               // 디딤 시작
         on[i] = true;
+        fworn[i] = worn;                                   // 설피 신기·벗기는 디딜 때부터
         xy[i][0] = x; xy[i][1] = y;
         sidx[i] = soil_at(x, y);
         zp[i] = std::max(surface(x, y) - top[i], 0.0);
@@ -307,7 +311,7 @@ struct FootSoil {
       if (on[i] && f > 0) {                                // 소성 침하
         const double z = zp[i];
         const int k = sidx[i];
-        const double *zt = c.z_tab[k], *ft = worn ? c.f_tab_shoe[k] : c.f_tab[k], *at = worn ? c.a_tab_shoe[k] : c.a_tab[k];
+        const double *zt = c.z_tab[k], *ft = fworn[i] ? c.f_tab_shoe[k] : c.f_tab[k], *at = fworn[i] ? c.a_tab_shoe[k] : c.a_tab[k];
         double fb = z > zt[0] ? soil_interp(z, zt, ft, c.n_tab) : 0.0;
         if (f > fb) {
           double z_eq = soil_interp(f, ft, zt, c.n_tab);
@@ -331,7 +335,8 @@ struct FootSoil {
       const double bottom = zc - c.r;
       const double h = surface(x, y) - hole(x, y) - bottom;
       const int k = soil_at(x, y);                        // 지금 지나가는 곳의 흙
-      const double pc = worn ? c.p_coef_shoe[k] : c.p_coef[k];
+      const bool fw = fworn[i];
+      const double pc = fw ? c.p_coef_shoe[k] : c.p_coef[k];
       if (h <= 0 || pc <= 0) continue;
       mjtNum point[3] = {x, y, bottom + 0.5 * std::min(h, 2 * c.r)};
       mj_jac(m, d, jac.data(), nullptr, point, c.foot_body[i]);
@@ -345,10 +350,10 @@ struct FootSoil {
       const double vh = std::sqrt(v[0] * v[0] + v[1] * v[1]);
       for (int up = 0; up < 2; up++) {
         double speed, u0 = 0.0, u1 = 0.0, u2 = 0.0, area;
-        if (up) { speed = v[2]; u2 = 1.0; area = worn ? shoe_top_area(h, c.shoe_radius, c.shoe_thickness) : top_area(h, c.r); }
+        if (up) { speed = v[2]; u2 = 1.0; area = fw ? shoe_top_area(h, c.shoe_radius, c.shoe_thickness) : top_area(h, c.r); }
         else {
           speed = vh;
-          area = worn ? shoe_front_area(h, c.r, c.shoe_radius, c.shoe_thickness) : front_area(h, c.r);
+          area = fw ? shoe_front_area(h, c.r, c.shoe_radius, c.shoe_thickness) : front_area(h, c.r);
           if (speed >= 1e-6) { u0 = v[0] / speed; u1 = v[1] / speed; }
         }
         if (speed < 1e-6 || area <= 0) continue;
@@ -621,7 +626,9 @@ int main(int argc, char** argv) {
       te.stance_n = soil->stance_n;
       for (int k = 0; k < MAX_SOILS; k++) { te.sink_by[k] = soil->sink_by[k]; te.n_by[k] = soil->n_by[k]; }
       te.soil_seq = soil->soil_seq;
-      te.shoe_worn = soil->worn ? 1u : 0u;
+      uint32_t sw = soil->worn ? 16u : 0u;                 // 비트 4: 신으라는 상태, 비트 0~3: 발마다 실제로 신었나
+      for (int i = 0; i < 4; i++) if (soil->fworn[i]) sw |= 1u << i;
+      te.shoe_worn = sw;
     }
     for (int b = 0; b < std::min((int)m->nbody, NBODY_MAX); b++) {
       for (int a = 0; a < 3; a++) te.body_xpos[3 * b + a] = d->xpos[3 * b + a];

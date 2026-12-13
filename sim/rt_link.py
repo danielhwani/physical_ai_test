@@ -77,6 +77,16 @@ def build():
     return CORE
 
 
+def render_source(sim):
+    """화면에 그릴 MuJoCo 밖 바디: 같은 프로세스 Chrono 차 + 설피 원판 (foot_soil.shoe). 설피 위치는 코어 참값으로 맞춘
+    관리 프로세스의 발 위치 (mirror -> mj_forward), 신었나는 코어 상태 (soil_mirror)를 따른다."""
+    shoe = sim.foot_soil.shoe_visual() if sim.foot_soil is not None else None
+    if shoe is None:
+        return sim.cosim
+    from .drone import RenderSources
+    return RenderSources([sim.cosim, shoe])
+
+
 def steps_for(duration, timestep, decim):
     """sim.runner와 같은 스텝 수: 물리 스텝마다 시각을 더하며 '시각 < duration'인 동안 (부동소수점 누적까지 같게)."""
     t, n = 0.0, 0
@@ -299,7 +309,7 @@ class RosBrain(InprocBrain):
     def __init__(self, sim, link, scn_path, policy=None, remote=False, log_dir=None, bridge=None, viz=False):
         from .ros2_bridge import Ros2StreamPublisher, launch_controller_node
         self.link, self.remote = link, remote
-        self.bridge = bridge or Ros2StreamPublisher(sim.model, sim.terrain, sim.cosim)
+        self.bridge = bridge or Ros2StreamPublisher(sim.model, sim.terrain, render_source(sim))
         self.bridge.enable_robot_io()
         self.bridge.publish_brain_config(sim.scn, policy, viz)    # 다른 PC 두뇌는 --scenario 없이 이걸 받는다
         self.proc = None if remote else launch_controller_node(log_dir or ROOT / "build/rt", scn_path, policy, viz=viz)
@@ -610,8 +620,9 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
             fs.on[i], fs.zp[i], fs.xy[i] = bool(e.soil_on >> i & 1), e.soil_zp[i], [e.soil_xy[2 * i], e.soil_xy[2 * i + 1]]
         fs.stance_n, fs.sink_sum, fs.sink_max, fs.slip_sum = int(e.stance_n), e.sink_sum, e.sink_max, e.slip_sum
         fs.plow_work, fs.plow_work_up = e.plow_work, e.plow_work_up
-        if fs.shoe:
-            fs.worn = bool(e.shoe_worn)
+        if fs.shoe:                            # 비트 4: 신으라는 상태, 비트 0~3: 발마다 실제로 신었나 (rt/shm_layout.h)
+            fs.worn = bool(e.shoe_worn >> 4 & 1)
+            fs.fworn = [bool(e.shoe_worn >> i & 1) for i in range(4)]
         fs.n_by[:] = [int(e.n_by[k]) for k in range(len(fs.soils))]
         fs.sink_by[:] = [e.sink_by[k] for k in range(len(fs.soils))]
     odom_offset = [None]
@@ -736,7 +747,7 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
                 print(f"DIS 시나리오 콘솔 대기: UDP {dis.get('host', '127.0.0.1')}:{dis_srv.port}{' (인증)' if dis.get('key') else ''}")
         if viz or brain == "ros":
             from .ros2_bridge import Ros2StreamPublisher, launch_mujoco_viewer, launch_rviz_stack
-            bridge = Ros2StreamPublisher(sim.model, sim.terrain, sim.cosim,
+            bridge = Ros2StreamPublisher(sim.model, sim.terrain, render_source(sim),   # Chrono 차 + 설피 원판
                                          soil_regions=sim.foot_soil.display_regions() if sim.foot_soil is not None else None)
             if sim.foot_soil is not None:
                 from .stream import TerrainOverlayStream

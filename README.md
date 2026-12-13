@@ -1476,6 +1476,8 @@ python -m sim.runner scenarios/two_cars_cross.yaml --godot --set foot_soil.prese
 
 ```bash
 python -m sim.runner scenarios/soft_shoe.yaml --godot     # 무른 흙: 설피 신고 걷다가 8초에 벗고 13초에 다시 신는다
+python -m sim.rt_link scenarios/soft_shoe_console.yaml --brain ros --godot --dis-port 3000 --dis-wait   # 콘솔로 직접 (10분, 앞뒤 ±50 m)
+python -m dis_console.console --sim 127.0.0.1:3000        # 다른 터미널: cmd 0.3 / shoe off / shoe on / cmd 0 / status / end
 python conformance/test_foot_soil.py                      # 설피 시험 3개 포함
 ```
 
@@ -1525,6 +1527,10 @@ events:
 (`shoe_FL` 등, 짙은 파랑, 메쉬 `build/scene_meshes/shoe/`)를 넣었다 (`sim/foot_soil.py` `ShoeVisual`). 신은 동안은 발 구 바닥에
 놓이고, 벗으면 땅속 깊이 둔다 (안 보임). Godot와 RViz가 그린다. MuJoCo 화면에는 없고, LiDAR와 물리에도 안 들어간다.
 시험: `conformance/test_render_stream.py` `test_shoe_shown_and_hidden`.
+C++ 코어 경로 (`sim.rt_link`)는 처음에 화면 전송기에 Chrono 차 (`sim.cosim`)만 넘겨 설피가 안 보였다 (사용자 지적). 지금은
+`sim/rt_link.py` `render_source(sim)` (Chrono 차 + 설피 원판)을 넘긴다 (화면용, ROS 두뇌용 둘 다). 원판 위치는 코어 참값으로 맞춘
+관리 프로세스의 발 위치 (`mirror` -> `mj_forward`), 신었나는 코어 상태 (`TruthEntry.shoe_worn`)를 따른다. `--brain ros`로 화면 없이
+돌려 장면 목록에 원판 4개, `/tf`에서 8초에 숨고 13초에 다시 나타나는 것을 확인했다.
 
 *C++ 실시간 코어* (2026-12-13, 처음에는 `sim.runner` 전용으로 두고 미뤘다가 넣었다): `rt/rt_core.cpp` `FootSoil`이 같은 계산을
 같은 연산 순서로 한다. 공유 메모리 규약 (`rt/shm_layout.h`, `rt/shm.py`, 판 13 -> 14)에 설피 크기·처음 상태와 흙마다 설피용
@@ -1536,6 +1542,23 @@ events:
 비트 단위로 같다. 실시간 (`python -m sim.rt_link scenarios/soft_shoe.yaml --brain shm`)도 넘어지지 않고 신기·벗기 기록이 남는다.
 
 *한계*: 설피 무게, 발목에서의 각도, 흙이 원판 위에 쌓이는 것은 넣지 않았다.
+
+*ROS 두뇌에서 넘어진 까닭과 고친 것* (2026-12-13)
+- `sim.rt_link --brain ros` + 지형 인지로 `soft_shoe`를 실시간으로 돌리면 맨발 구간 (8~13초) 뒤에 넘어졌다 (14.2초, 17.1초, 2 / 2).
+  shm 두뇌, 지형 인지 끔, 설피 계속 신음이면 넘어지지 않았다.
+- **ROS 경로의 버그가 아니다**: lockstep으로 돌리면 ROS, shm, Python 러너가 똑같다 (3.266 m, 넘어짐 없음). 실시간 ROS는 처음 (0.04초)부터
+  1 mm 아래로 다르다 (명령이 가끔 40~120 ms 늦음, shm은 0번). 그 차이가 설피 신은 동안 (0~8초)에는 0.3 -> 1.6 cm로 커지지 않다가,
+  **맨발로 깊은 진흙에 박힌 동안 (8~12초)에는 1.6 -> 9.7 cm로 빠르게 커졌다** (혼돈적인 구간). lockstep에 명령 지연을 늘 3주기 (60 ms)
+  넣어도 같은 구간에서 넘어졌다 (1 / 3). 즉 맨발 진흙 구간이 불안정해 작은 시간 차가 넘어짐으로 커진다. 실제 로봇이면 통신이 늘
+  조금씩 흔들리니 이 구간은 정말 위험하다.
+- **고친 것 1: 무른 흙에서 멈춰 서기** (`control/soil_monitor.py` `hold`, 아래 "무른 흙 알아채기"): 경고가 켜지면 버둥대며 걷지 않고 서서
+  운용자를 기다린다.
+- **고친 것 2: 설피는 발마다, 그 발이 다음에 디딜 때부터** (`fworn`): 멈춰 선 동안 맨발이 더 빠지고 (3.9 -> 8.5 cm), 그 상태에서 설피를
+  신기면 박힌 발에 원판이 생겨 덮인 흙을 들어 올리는 저항이 커서 걸어 나오다 넘어졌다 (Python 러너에서도). 흙 속에 박힌 발에는
+  설피를 신길 수 없으니, 발을 빼 공중에 든 뒤 다음에 디딜 때부터 바뀌게 했다 (벗기도 같다). Python과 C++ 코어 둘 다, 화면 원판도 발마다.
+  공유 메모리 `TruthEntry.shoe_worn`은 비트 4가 신으라는 상태, 비트 0~3이 발마다 실제 상태다 (규약 판 15).
+- 결과 (`soft_shoe`, 실시간): ROS 두뇌 0 / 3 넘어짐 (전: 2 / 2), shm 0 / 2. Python 러너 lockstep 2.66 m, 넘어짐 없음 (서 있는 동안 높이 보정 뒤). 보정 뒤 실시간 ROS 0 / 3, shm 0 / 1 다시 확인.
+  멈춰 서기가 보행에 들어가므로 실시간 결과는 스캔 도착 시각에 따라 실행마다 조금 다르다 (1.8~3.0 m).
 
 **무른 흙 알아채기 (`control/soil_monitor.py`, 2026-12-13): 로봇이 "발이 빠진다"를 알리고 운용자가 설피를 신긴다**
 
@@ -1574,7 +1597,24 @@ python -m sim.runner scenarios/soft_shoe.yaml --godot     # 8초에 설피를 �
 상대 위치는 맞다. 필요한 것: 장착 보정 (LiDAR 각도 1° 오차면 0.5 m 앞 땅이 약 0.9 cm 틀어진다. 실제 로봇은 캘리브레이션),
 같은 순간 (0.15초 넘은 스캔은 안 씀), 남는 일정한 치우침 (단단한 땅에서 접촉점이 LiDAR 땅보다 10 mm 낮음, 장착·모델 오차를 흡수).
 한계: 다리 치수·엔코더 오차는 그대로 들어가고 (시뮬레이터는 명세와 모델이 같아 정확), 발이 비스듬히 닿아도 공의 가장 아래 점으로 본다.
-- 지형 인지 트롯이면 켜진다 (알리기만 하고 보행은 바꾸지 않는다). 끄기: `controller.perception.soil_monitor: false`.
+- **멈춰 서기** (기본 켬): 경고가 켜지면 서서 기다린다 (차 감시처럼 걸음 시계에 속도 0). 운용자가 대응하고 (`shoe on` 등) 이동 명령을
+  다시 보내면 (`cmd 0.3`) 걷는다. 로봇은 설피를 신었는지 모르므로 운용자의 새 명령을 "확인했다, 가라"로 받는다. 다시 걸은 뒤 5초
+  (`grace_s`)는 경고가 켜져 있어도 멈추지 않는다 (깊은 구멍에서 걸어 나올 시간). 그 뒤에도 깊이 빠지면 다시 멈춘다 (설피 없이 가라고 한 경우).
+  서 있는 동안 경고가 스스로 꺼지면 (덜 빠짐) 저절로 다시 걷는다 (`go_clear`). 맨발이면 서 있는 동안 더 빠져 꺼지지 않는다.
+  다시 멈추는 것은 5초가 지나고, 경고가 켜져 있고, 빠진 깊이가 2초 동안 5 mm 넘게 줄지 않을 때만이다 (설피를 신고 깊은 구멍에서
+  나오는 중이면 멈추지 않게).
+  MOP `soil_holds`, `soil_hold_s`, `soil_hold_events` (시각, hold/go/go_clear, cm). 끄기: `controller.perception.soil_monitor: {hold: false}`.
+- **서 있는 동안 높이 추정 보정**: 멈춰 선 동안 맨발이 더 빠지는데 (6초에 3 -> 9 cm) 새 디딤이 없어 높이 잇기 (`relink_new_contacts`)가 못
+  잡는다. 그 채로 다시 걸으면 지도·디딜 곳 높이가 어긋나 몸이 14~17° 숙여지다 넘어졌다. 그래서 서 있는 동안 측정한 침하가 늘어난 만큼
+  높이 추정 전체를 내린다 (`control/estimator.py` `shift_height`). 측정은 LiDAR 흙 표면과 다리로 하므로 높이 추정과 얽히지 않는다.
+- **운용 흐름 시험** (`soft_shoe_console` 지형, 10초에 설피 벗김, 45초, lockstep):
+
+  | 운용자 | 결과 |
+  |---|---|
+  | 16초 `shoe on`, 17초 `cmd 0.3` | 걸어 나감 7.26 m, 다시 멈추지 않음 (보정 전: 22초에 다시 멈추고, 저절로 출발한 뒤 32초에 넘어짐) |
+  | 설피 없이 17초 `cmd 0.3`만 | 5초 걸어 본 뒤 22초에 다시 멈춤 (안전) |
+  | 16초 `shoe on`만 (출발 명령 없음) | 계속 서서 기다림 |
+- 지형 인지 트롯이면 켜진다. 전부 끄기: `controller.perception.soil_monitor: false`.
 
 | 흙 (평지 12초) | 실제 침하 | 로봇의 추정 | 경고 |
 |---|---|---|---|
@@ -1585,8 +1625,10 @@ python -m sim.runner scenarios/soft_shoe.yaml --godot     # 8초에 설피를 �
 
 - 단단한 땅의 오경보: `two_cars_cross` 출발 요철 최대 0.3 cm, 5 cm 자국 최대 2.6 cm (뒷발이 자국 안일 때), 3 cm 자국 1.7 cm. 모두 경고 없음.
   다만 5 cm 자국의 2.6 cm는 경고 기준 3 cm에 가깝다 (더 깊은 자국이면 잠깐 켜질 수 있다).
-- `soft_shoe` (설피 신고 걷다 8초에 벗고 13초에 신음): 9.16초에 경고 (3.9 cm), 15.66초에 해제 (벗은 동안 생긴 깊은 구멍에서 나오는 데 걸림).
-- **어디에 나오나**: Godot 화면 `SOFT SOIL - put on shoes?  sink 7.0 cm  shoe off`, RViz `SOFT_SOIL|sink=7.0cm|shoe=off`,
+- `soft_shoe` (설피 신고 걷다 8초에 벗고 13초에 신음, 13.5초에 운용자 출발 명령): 9.18초에 경고 (3.1 cm), 9.2초에 멈춤, 13.5초에 출발,
+  16.94초에 해제 (멈춰 선 동안 더 깊어진 구멍에서 나오는 데 걸림). 멈춰 서기 전에는 9.16초 경고, 15.66초 해제였다.
+- **어디에 나오나**: Godot 화면 `SOFT SOIL - put on shoes?  sink 7.0 cm  shoe off` (멈춰 서 있으면 `HOLD (soft soil) - put on shoes,
+  then send a move command`), RViz `SOFT_SOIL|sink=7.0cm|shoe=off` (멈추면 앞에 `HOLD|`), 콘솔 `[무른 흙에서 멈춤: shoe on 뒤 cmd로 다시 출발]`,
   DIS 콘솔 주기 보고 `무른 흙! 발 7.0 cm 빠짐 (shoe on?) 설피 벗음` (운용자가 `shoe on`), MOP `soil_sink_est_mean_m`,
   `soil_sink_est_max_m`, `soil_alerts` (시각, soft/clear, cm). 상태 보고 `/sim/status`의 `soil_monitor` {sink_cm, alert, shoe}.
 - 같은 프로세스 보행기일 때만 상태에 나온다 (`--controller-node`, `sim.rt_link`의 별도 프로세스 두뇌 shm·ros면 아직 없음). 시험: `conformance/test_perception.py`
@@ -2392,7 +2434,7 @@ cmake --build build/rt
   달라진다. 이 둘 덕분에 `--lockstep`이 `sim.runner`와 비트 단위로 같다.
 - **필요한 것**: 시스템 `cmake`와 C++ 컴파일러 (g++), mj_ros 환경을 켠 상태 (맞는 MuJoCo를 찾도록).
 - **다시 빌드할 때**: C++ 코드 (`rt/rt_core.cpp`, `rt/shm_layout.h`)가 바뀌었을 때 (`git pull` 뒤 포함). 안 하면 시작할 때
-  "공유 메모리 규약이 다르다 (version ...)" 오류가 난다 (`rt/shm.py`와 코어의 규약 판이 맞아야 한다. 지금 14).
+  "공유 메모리 규약이 다르다 (version ...)" 오류가 난다 (`rt/shm.py`와 코어의 규약 판이 맞아야 한다. 지금 15).
 
 **실행기 고르기: `sim.runner`, `sim.rt_link`, `sim.rt_link --lockstep`**. 시나리오와 `--set` 옵션은 둘 다 같다.
 

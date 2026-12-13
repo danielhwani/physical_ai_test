@@ -284,6 +284,8 @@ class Console:
             shoe = "" if sm.get("shoe") is None else (" 설피 신음" if sm["shoe"] else " 설피 벗음")
             text += (f"  무른 흙! 발 {sm['sink_cm']:.1f} cm 빠짐 (shoe on?)" if sm["alert"] and not sm.get("shoe")
                      else f"  발 침하 {sm['sink_cm']:.1f} cm") + shoe
+            if sm.get("holding"):
+                text += "  [무른 흙에서 멈춤: shoe on 뒤 cmd로 다시 출발]"
         dr = r.get("drone")
         if dr:
             text += f"  drone:{dr['state']}" + (f" x={dr['x']:.1f} y={dr['y']:.1f} z={dr['z']:.1f}" if dr["state"] == "on" else "")

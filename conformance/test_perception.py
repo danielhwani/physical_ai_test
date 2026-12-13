@@ -11,7 +11,8 @@
 6. 걷는 동안 알고리즘이 뽑은 height_scan 입력이 참 지형(같은 격자, 참 자세)과 맞는다 -> 강화학습에서 시뮬레이터 지형으로
    뽑는 값과 배치 때 LiDAR 지도에서 뽑는 값이 같은 뜻이다
 7. 무른 흙 알아채기 (control/soil_monitor.py): 로봇이 LiDAR 흙 표면과 다리로 잰 발바닥으로 추정한 침하가 실제 침하와 맞고,
-   단단한 땅에서는 경고가 없고, 무른 흙에서 설피를 벗으면 경고가 켜지고 다시 신으면 꺼진다 (scenarios/soft_shoe.yaml)
+   단단한 땅에서는 경고가 없고, 무른 흙에서 설피를 벗으면 경고가 켜지고 다시 신으면 꺼진다 (scenarios/soft_shoe.yaml).
+   경고가 켜지면 서서 기다리고, 운용자가 이동 명령을 다시 보내면 걷는다
 """
 import contextlib
 import copy
@@ -224,7 +225,7 @@ def _soil_run(scn, seconds):
 
 def test_soil_monitor_estimates_sink_and_alerts():
     flat = yaml.safe_load((ROOT / "scenarios/flat_trot.yaml").read_text())
-    flat["controller"]["perception"] = {"sensor": "front_lidar"}
+    flat["controller"]["perception"] = {"sensor": "front_lidar", "soil_monitor": {"hold": False}}   # 추정 정확도: 걸으면서 비교
     flat["duration"] = 8.0
     flat["events"] = [{"t": 1.0, "action": "set_command", "vx": 0.35, "yaw_rate": 0.0}]
     res = {}
@@ -241,11 +242,13 @@ def test_soil_monitor_estimates_sink_and_alerts():
     assert not res["rigid"][2] and not res["firm"][2], res      # 단단한 땅, 보통 흙: 경고 없음
     assert res["soft"][2] and res["soft"][2][0][1] == "soft", res
     sim, mon, _ = _soil_run(yaml.safe_load((ROOT / "scenarios/soft_shoe.yaml").read_text()), 20.0)
-    ev = mon.events
+    ev, hold = mon.events, mon.hold_events
     sim.close()
     assert [k for _, k, _ in ev] == ["soft", "clear"] and 8.0 < ev[0][0] < 13.0 and ev[1][0] > 13.0, ev   # 벗은 동안만
+    # 경고가 켜지면 서서 기다리고 (맨발로 버둥대며 걷지 않음), 운용자의 새 명령 (13.5초)에 다시 걷는다
+    assert [k for _, k, _ in hold] == ["hold", "go"] and 8.0 < hold[0][0] < 13.0 and abs(hold[1][0] - 13.5) < 0.05, hold
     print("    추정 / 실제 침하 (cm): " + ", ".join(f"{n} {e * 100:.1f} / {t * 100:.1f}" for n, (e, t, _) in res.items())
-          + f" | soft_shoe 경고 {ev}")
+          + f" | soft_shoe 경고 {ev}, 멈춤 {hold}")
 
 
 if __name__ == "__main__":
