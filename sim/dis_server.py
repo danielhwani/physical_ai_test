@@ -29,6 +29,8 @@ from dis_console import envelope as E
 from dis_console import protocol as P
 from dis_console.pdulog import PduRecorder
 
+from .stream import soil_monitor_status
+
 REPORT_DT = 0.2          # 주기 보고 (벽시계 s). 콘솔이 로봇 기준 위치(ahead)를 계산할 수 있게 짧게
 RETAIN_S = 60.0          # 끝난 요청 기억 시간 (벽시계 s)
 
@@ -464,7 +466,8 @@ class DisScenarioServer:
                     {"type": "HMMWV", "x": round(sim.cosim.vehicle["pos"][0], 2), "y": round(sim.cosim.vehicle["pos"][1], 2),
                      "speed": round(sim.cosim.vehicle["speed"], 2)}])
                 + ([] if getattr(sim, "fleet", None) is None else [dict(v, type="HMMWV") for v in sim.fleet.status()]),
-                **({} if getattr(sim, "drone", None) is None else {"drone": sim.drone.status()})}
+                **({} if getattr(sim, "drone", None) is None else {"drone": sim.drone.status()}),
+                **({} if soil_monitor_status(sim) is None else {"soil_monitor": soil_monitor_status(sim)})}
         for ent, addr in self.consoles.items():
             pdu = E.DataPdu(self.exercise_id, P.SIM_ENTITY, ent, P.payload(P.REPORT, body))
             self._send(E.encode(pdu), addr)

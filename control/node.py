@@ -20,6 +20,7 @@ from .observation import height_scan_grid
 from .onnx_policy import OnnxPolicyController
 from .terrain_map import TerrainPerception
 from .trot import TrotController
+from .soil_monitor import SoilMonitor
 from .vehicle_guard import VehicleGuard
 
 # 일어서기: 보행을 멈추고 지금 관절 각도에서 서 있는 자세(기본 자세)까지 천천히 옮긴 뒤(관절 최대 RECOVER_RATE rad/s,
@@ -40,6 +41,7 @@ class ControllerNode:
         """controller_cfg: 시나리오의 controller 절 (트롯). policy: 정책 카드 경로 (ONNX).
         lidar_defs: specs/go2_sensors.yaml의 lidars (장착 보정값). 트롯의 perception.sensor가 있을 때 필요."""
         self.terrain, self.sensor, self.guard = None, None, None
+        self.soil_monitor = None      # 무른 흙 알아채기 (지형 인지 트롯, perception.soil_monitor: false면 끔. 알리기만 한다)
         # 새로 디딘 발 높이를 디딘 다른 발과의 지도 높이 차로 잇는다 (무른 흙 표류 막기. 지형 인지 트롯, perception.height_fix: false면 끔)
         self.height_fix = False
         self.height_fix_flat = 0.035
@@ -64,6 +66,8 @@ class ControllerNode:
                 self.height_fix_flat = pcfg.get("height_fix_flat", 0.035)
                 if self.height_fix:                  # 높이 잇기의 기준: 출발 발밑을 지도에 채운다
                     self.terrain.seed_footprint, self.terrain.seeded = True, False
+                if pcfg.get("soil_monitor", True) is not False:
+                    self.soil_monitor = SoilMonitor(pcfg.get("soil_monitor"), self.terrain.R_mount, self.terrain.p_mount)
                 if pcfg.get("vehicle_guard"):    # 차 감시: 앞쪽 길 양옆에 키 큰 물체가 보이면 서서 기다린다 (control/vehicle_guard.py)
                     tp = self.terrain
                     self.guard = VehicleGuard(pcfg["vehicle_guard"], tp.R_mount, tp.p_mount, tp.body_box)
@@ -105,6 +109,8 @@ class ControllerNode:
             self.terrain.reset()
         if self.guard is not None:
             self.guard.reset()
+        if self.soil_monitor is not None:
+            self.soil_monitor.reset()
         self.op_cmd = (0.0, 0.0)      # 운용자 명령 (차 감시가 막으면 걸음 시계에는 속도 0을 넣는다)
         self.scan_buf, self.pose_hist = [], {}
 
@@ -150,6 +156,8 @@ class ControllerNode:
                 self.terrain.add_scan(pts, *self.pose_hist[key])
                 if self.guard is not None:
                     self.guard.add_scan(ts, pts, *self.pose_hist[key])
+                if self.soil_monitor is not None:
+                    self.soil_monitor.add_scan(ts, pts, self.pose_hist[key][0])
         for k in [k for k in self.pose_hist if k < t - 1.0]:          # 1초 넘은 자세 기록은 버린다
             del self.pose_hist[k]
 
@@ -210,6 +218,8 @@ class ControllerNode:
         if self.terrain is not None:
             self.pose_hist[t] = self.terrain.update(est)
             self._integrate_scans(t, self.iface.control_dt)
+        if self.soil_monitor is not None:                # 무른 흙 알아채기: 지난 주기까지 들어온 스캔의 흙 표면 vs 디딘 발바닥
+            self.soil_monitor.update(t, self.estimator.rel_z)
         # 관측은 추정값으로 만든다 (MuJoCo 배치 규약의 qpos/qvel 자리에 추정 자세, 측정 각속도, 엔코더 값)
         qpos = np.concatenate([[0.0, 0.0, 0.0], est.quat_wxyz, est.q])
         qvel = np.concatenate([est.R @ est.v_body, est.gyro, est.dq])

@@ -70,6 +70,10 @@ def status_lines(s):
              f"late_steps={s['late_steps']}"]
     if s.get("soil"):
         lines.append(f"soil:{s['soil']}")
+    sm = s.get("soil_monitor")
+    if sm and sm.get("sink_cm") is not None:
+        lines.append(("SOFT_SOIL|" if sm["alert"] else "") + f"sink={sm['sink_cm']:.1f}cm"
+                     + ("" if sm.get("shoe") is None else ("|shoe=on" if sm["shoe"] else "|shoe=off")))
     for v in s.get("vehicles", []):
         lines.append(f"{v['name']}:dist={v['distance']:.1f}m,speed={v['speed']:.1f}m/s")
     ev = s.get("event")

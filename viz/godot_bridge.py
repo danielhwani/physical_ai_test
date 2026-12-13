@@ -87,6 +87,11 @@ def status_lines(s):
              f"late steps {s['late_steps']}"]
     if s.get("soil"):
         lines.append(f"soil {s['soil']}")
+    sm = s.get("soil_monitor")
+    if sm and sm.get("sink_cm") is not None:          # 로봇이 알아챈 무른 흙 (화면 글자는 ASCII만)
+        shoe = "" if sm.get("shoe") is None else ("  shoe ON" if sm["shoe"] else "  shoe off")
+        lines.append(("SOFT SOIL - put on shoes?  " if sm["alert"] and not sm.get("shoe") else "")
+                     + f"sink {sm['sink_cm']:.1f} cm" + shoe)
     for v in s.get("vehicles", []):
         lines.append(f"{v['name']}  dist {v['distance']:.1f} m  speed {v['speed']:.1f} m/s")
     ev = s.get("event")

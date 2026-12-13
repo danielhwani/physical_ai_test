@@ -10,6 +10,8 @@
 5. 관측 규약 height_scan (specs/go2_control.yaml observation_perceptive): 격자 순서, 평지 = 0, 모르는 칸, 자르기
 6. 걷는 동안 알고리즘이 뽑은 height_scan 입력이 참 지형(같은 격자, 참 자세)과 맞는다 -> 강화학습에서 시뮬레이터 지형으로
    뽑는 값과 배치 때 LiDAR 지도에서 뽑는 값이 같은 뜻이다
+7. 무른 흙 알아채기 (control/soil_monitor.py): 로봇이 LiDAR 흙 표면과 다리로 잰 발바닥으로 추정한 침하가 실제 침하와 맞고,
+   단단한 땅에서는 경고가 없고, 무른 흙에서 설피를 벗으면 경고가 켜지고 다시 신으면 꺼진다 (scenarios/soft_shoe.yaml)
 """
 import contextlib
 import copy
@@ -206,6 +208,44 @@ def test_vehicle_guard_holds_and_clears():
     Rz = np.array([[np.cos(yaw), -np.sin(yaw), 0], [np.sin(yaw), np.cos(yaw), 0], [0, 0, 1]])
     g.add_scan(4.0, car, Rz, p)
     assert g.update(4.0, dt) and g.holds == 2
+
+
+def _soil_run(scn, seconds):
+    sim = Simulation(scn)
+    mon = sim.controller.soil_monitor
+    est = []
+    with contextlib.redirect_stdout(io.StringIO()):
+        while sim.data.time < seconds:
+            sim.step_control()
+            if mon.sink is not None:
+                est.append(mon.sink)
+    return sim, mon, np.array(est)
+
+
+def test_soil_monitor_estimates_sink_and_alerts():
+    flat = yaml.safe_load((ROOT / "scenarios/flat_trot.yaml").read_text())
+    flat["controller"]["perception"] = {"sensor": "front_lidar"}
+    flat["duration"] = 8.0
+    flat["events"] = [{"t": 1.0, "action": "set_command", "vx": 0.35, "yaw_rate": 0.0}]
+    res = {}
+    for name, fs in (("rigid", None), ("firm", {"preset": "firm"}), ("soft", {"preset": "soft"})):
+        scn = copy.deepcopy(flat)
+        if fs:
+            scn["foot_soil"] = fs
+        sim, mon, est = _soil_run(scn, 8.0)
+        true = sim.foot_soil.mop()["foot_sink_mean_m"] if sim.foot_soil else 0.0
+        res[name] = (float(np.median(est[len(est) // 2:])), true, list(mon.events))
+        sim.close()
+    for name, (e, t, ev) in res.items():
+        assert abs(e - t) < 0.012, res                           # 추정 침하가 실제와 1.2 cm 안
+    assert not res["rigid"][2] and not res["firm"][2], res      # 단단한 땅, 보통 흙: 경고 없음
+    assert res["soft"][2] and res["soft"][2][0][1] == "soft", res
+    sim, mon, _ = _soil_run(yaml.safe_load((ROOT / "scenarios/soft_shoe.yaml").read_text()), 20.0)
+    ev = mon.events
+    sim.close()
+    assert [k for _, k, _ in ev] == ["soft", "clear"] and 8.0 < ev[0][0] < 13.0 and ev[1][0] > 13.0, ev   # 벗은 동안만
+    print("    추정 / 실제 침하 (cm): " + ", ".join(f"{n} {e * 100:.1f} / {t * 100:.1f}" for n, (e, t, _) in res.items())
+          + f" | soft_shoe 경고 {ev}")
 
 
 if __name__ == "__main__":

@@ -140,6 +140,15 @@ class TerrainOverlayStream:
                 "encoding": "base64-float32-le", "heights": encode_heights(self.sent[r0:r1, c0:c1])}
 
 
+def soil_monitor_status(sim):
+    """로봇 쪽 무른 흙 알아채기 (control/soil_monitor.py)의 상태 + 설피를 신었나. 같은 프로세스 보행기일 때만 (없으면 None)."""
+    mon = getattr(getattr(sim, "controller", None), "soil_monitor", None)
+    if mon is None or getattr(sim, "remote", None) is not None:
+        return None
+    fs = getattr(sim, "foot_soil", None)
+    return dict(mon.status(), shoe=(fs.worn if fs is not None and fs.shoe else None))
+
+
 def build_status(sim, start_xy, energy, late, final_mop=None):
     """시험 상태 값. 표시 형식(문구, 색)은 렌더러 어댑터가 정한다."""
     d = sim.data
@@ -168,6 +177,7 @@ def build_status(sim, start_xy, energy, late, final_mop=None):
         "frozen": bool(getattr(sim, "frozen", False)),
         "soil": (sim.foot_soil.region_name_at(float(d.qpos[0]), float(d.qpos[1]))
                  if getattr(sim, "foot_soil", None) is not None else None),   # 몸통 아래 흙 (무른 흙을 켰을 때)
+        "soil_monitor": soil_monitor_status(sim),                            # 로봇이 알아챈 무른 흙 (추정 침하, 경고, 설피)
         "final_mop": final_mop,
     }
 

@@ -899,6 +899,9 @@ def run(args):
     if guard is not None:                     # 차 감시 (로봇 쪽): 선 횟수, 기다린 시간, 서고 다시 걸은 시각 (점 수)
         mop["guard_holds"], mop["guard_hold_s"] = guard.holds, round(guard.hold_s, 2)
         mop["guard_events"] = guard.events
+    soilmon = getattr(sim.controller, "soil_monitor", None) if sim.remote is None else None
+    if soilmon is not None:                   # 무른 흙 알아채기 (로봇 쪽): 추정 침하, 경고 켜짐/꺼짐 (시각, 종류, cm)
+        mop.update(soilmon.mop())
     unstuck = getattr(getattr(sim.controller, "ctrl", None), "unstuck", None) if sim.remote is None else None
     if unstuck is not None:                   # 멈춤 복구 (로봇 쪽): 멈춘 횟수, 극복, 포기, (시각, 종류, odom x, y)
         mop.update(unstuck.mop())

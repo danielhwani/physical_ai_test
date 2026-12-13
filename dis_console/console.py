@@ -279,6 +279,11 @@ class Console:
                 text += f"  {v['name']}:{v['state']}" + (f" x={v['x']:.1f} y={v['y']:.1f}" if v["state"] == "active" else "")
             else:
                 text += f"  {v['type']} x={v['x']:.1f} y={v['y']:.1f} {v['speed']:.1f} m/s"
+        sm = r.get("soil_monitor")                    # 로봇이 알아챈 무른 흙
+        if sm and sm.get("sink_cm") is not None:
+            shoe = "" if sm.get("shoe") is None else (" 설피 신음" if sm["shoe"] else " 설피 벗음")
+            text += (f"  무른 흙! 발 {sm['sink_cm']:.1f} cm 빠짐 (shoe on?)" if sm["alert"] and not sm.get("shoe")
+                     else f"  발 침하 {sm['sink_cm']:.1f} cm") + shoe
         dr = r.get("drone")
         if dr:
             text += f"  drone:{dr['state']}" + (f" x={dr['x']:.1f} y={dr['y']:.1f} z={dr['z']:.1f}" if dr["state"] == "on" else "")
