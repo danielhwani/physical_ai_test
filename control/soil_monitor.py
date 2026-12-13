@@ -120,8 +120,56 @@ class SoilMonitor:
         return {"sink_cm": None if self.sink is None else round(self.sink * 100, 1), "alert": self.alert,
                 "holding": self.holding}
 
+    def report(self, t):
+        """별도 프로세스 두뇌 -> 관리 프로세스 짧은 보고 (SoilMirror가 받아 상태 보고·MOP를 다시 만든다)."""
+        return {"t": float(t), "sink": None if self.sink is None else float(self.sink), "alert": self.alert, "holding": self.holding}
+
     def mop(self):
         return {"soil_sink_est_mean_m": round(self.sink_sum / self.sink_n, 4) if self.sink_n else None,
                 "soil_sink_est_max_m": round(self.sink_max, 4) if self.sink_n else None,
                 "soil_alerts": self.events, "soil_holds": self.holds, "soil_hold_s": round(self.hold_s, 2),
                 "soil_hold_events": self.hold_events}
+
+
+class SoilMirror:
+    """관리 프로세스 쪽: 별도 프로세스 두뇌 (sim.rt_link shm·ros, sim.runner --controller-node)가 보낸 SoilMonitor.report()로
+    상태 보고 (status)와 MOP (mop)를 다시 만든다. 경고·멈춤의 켜짐/꺼짐은 받은 상태가 바뀐 시각으로 기록한다
+    (같은 프로세스 SoilMonitor의 기록과 시각이 한 보고 간격 안에서 같다). 침하 평균·최대는 받은 값으로 센다."""
+
+    def __init__(self):
+        self.sink, self.alert, self.holding, self.last_t = None, False, False, None
+        self.events, self.hold_events = [], []
+        self.sink_max, self.sink_sum, self.sink_n = 0.0, 0.0, 0
+        self.holds, self.hold_s = 0, 0.0
+
+    def update(self, r):
+        """r: SoilMonitor.report() (같은 시각이나 더 이른 보고는 버린다)."""
+        if r is None or (self.last_t is not None and r["t"] <= self.last_t):
+            return
+        t, sink = r["t"], r["sink"]
+        cm = None if sink is None else round(sink * 100, 1)
+        if self.holding and self.last_t is not None:
+            self.hold_s += t - self.last_t
+        if sink is not None:
+            self.sink = sink
+            self.sink_max = max(self.sink_max, sink)
+            self.sink_sum += sink
+            self.sink_n += 1
+        if r["alert"] != self.alert:
+            self.events.append((round(t, 2), "soft" if r["alert"] else "clear", cm))
+        if r["holding"] != self.holding:
+            if r["holding"]:
+                self.holds += 1
+            self.hold_events.append((round(t, 2), "hold" if r["holding"] else "go", cm))
+        self.alert, self.holding, self.last_t = bool(r["alert"]), bool(r["holding"]), t
+
+    def status(self):
+        return {"sink_cm": None if self.sink is None else round(self.sink * 100, 1), "alert": self.alert,
+                "holding": self.holding}
+
+    def mop(self):
+        return {"soil_sink_est_mean_m": round(self.sink_sum / self.sink_n, 4) if self.sink_n else None,
+                "soil_sink_est_max_m": round(self.sink_max, 4) if self.sink_n else None,
+                "soil_alerts": self.events, "soil_holds": self.holds, "soil_hold_s": round(self.hold_s, 2),
+                "soil_hold_events": self.hold_events}
+

@@ -85,6 +85,9 @@ def main():
     ctrl = ControllerNode(spec, cfg, policy, lidars)
     pub_cmd = node.create_publisher(codec.Cmd, "/robot/low_cmd", 10)
     pub_est = node.create_publisher(codec.Est, "/control/estimate", 10)
+    # 무른 흙 알아채기 (control/soil_monitor.py) 보고: 10 Hz + 경고·멈춤이 바뀔 때 바로 (JSON 문자열, typed/json 모드와 상관없이)
+    pub_soil = node.create_publisher(String, "/control/soil", 10) if ctrl.soil_monitor is not None else None
+    last_soil = [None]
 
     viz = bool(publish) and ctrl.terrain is not None
     if viz:
@@ -112,6 +115,12 @@ def main():
                 pub_feet.publish(feet)
                 if steps[0] % 25 == 0:
                     pub_map.publish(cloud)
+        if pub_soil is not None:
+            r = ctrl.soil_monitor.report(cmd["t"])
+            flags = (r["alert"], r["holding"])
+            if steps[0] % 5 == 0 or flags != last_soil[0]:
+                pub_soil.publish(String(data=json.dumps(r)))
+                last_soil[0] = flags
         e = ctrl.est
         pub_est.publish(codec.est_msg({"t": cmd["t"], "v_body": e.v_body.tolist(), "yaw": e.yaw, "roll": e.roll,
                                        "pitch": e.pitch, "contacts": e.contacts.tolist(), "pos": e.pos.tolist(),

@@ -11,7 +11,7 @@ import os
 import time
 from pathlib import Path
 
-MAGIC, VERSION = 0x47324F52, 15
+MAGIC, VERSION = 0x47324F52, 16
 NJ, NQ, NV, NOISE_DIM, NOISE_RING, TRUTH_RING, OP_RING = 12, 19, 18, 36, 4096, 1024, 32
 NBODY_MAX, SCAN_MAX_PTS = 16, 32768
 SOIL_TAB, STAMP_RING, MAX_SOILS, MAX_REGIONS = 600, 256, 4, 8
@@ -61,7 +61,8 @@ class LowCmd(C.Structure):
 
 
 class Estimate(C.Structure):
-    _fields_ = [("seq", C.c_uint64), ("t", D), ("v_body", arr(D, 3)), ("yaw", D), ("contacts", arr(D, 4)), ("pos", arr(D, 3)), ("cmd", arr(D, 2))]
+    _fields_ = [("seq", C.c_uint64), ("t", D), ("v_body", arr(D, 3)), ("yaw", D), ("contacts", arr(D, 4)), ("pos", arr(D, 3)), ("cmd", arr(D, 2)),
+                ("soil_sink", D), ("soil_flags", C.c_uint32), ("pad", C.c_uint32)]
 
 
 class OpEntry(C.Structure):
@@ -279,12 +280,18 @@ class ShmView:
         c.q_des[:], c.dq_des[:], c.kp[:], c.kd[:], c.tau_ff[:] = cmd["q_des"], cmd["dq_des"], cmd["kp"], cmd["kd"], cmd["tau_ff"]
         c.seq = s + 2
 
-    def write_est(self, t, est, cmd):
+    def write_est(self, t, est, cmd, soil=None):
+        """soil: 무른 흙 알아채기 보고 (control/soil_monitor.py SoilMonitor.report, 없으면 None)."""
         e = self.shm.est
         s = e.seq
         e.seq = s + 1
         e.t, e.yaw = t, est.yaw
         e.v_body[:], e.contacts[:], e.pos[:], e.cmd[:] = est.v_body, est.contacts.astype(float), est.pos, cmd
+        if soil is None:
+            e.soil_sink, e.soil_flags = float("nan"), 0
+        else:
+            e.soil_sink = float("nan") if soil["sink"] is None else soil["sink"]
+            e.soil_flags = 1 | (2 if soil["alert"] else 0) | (4 if soil["holding"] else 0)
         e.seq = s + 2
 
     def read_est(self):
@@ -298,6 +305,10 @@ class ShmView:
                 continue
             out = {"t": e.t, "v_body": list(e.v_body), "yaw": e.yaw, "contacts": list(e.contacts), "pos": list(e.pos),
                    "cmd": list(e.cmd)}
+            f = int(e.soil_flags)
+            if f & 1:                          # 무른 흙 알아채기 보고 (SoilMonitor.report와 같은 모양)
+                out["soil"] = {"t": e.t, "sink": None if e.soil_sink != e.soil_sink else float(e.soil_sink),
+                               "alert": bool(f & 2), "holding": bool(f & 4)}
             if e.seq == a:
                 return out
         return None

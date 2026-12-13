@@ -586,8 +586,13 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
             est = {"t": br.node.last_t, "v_body": br.node.est.v_body, "yaw": br.node.est.yaw, "contacts": br.node.est.contacts}
         elif br.name == "ros":
             est = br.bridge.latest_est
+            if getattr(sim, "soil_remote", None) is not None:
+                for r in br.bridge.take_soil():
+                    sim.soil_remote.update(r)
         elif br.name == "shm":
             est = link.view.read_est()
+            if est and "soil" in est and getattr(sim, "soil_remote", None) is not None:
+                sim.soil_remote.update(est["soil"])
         ref = true_by_t.get(round(est["t"], 6)) if est else None
         if ref is not None:
             est_err_v.append(est["v_body"][0] - ref[0][0])
@@ -762,16 +767,22 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
             godot, godot_bridge = launch_godot(log_dir, points="godot_lidar" in viz,
                                                terrain="map" if map_proc is not None else "stream")   # 시뮬레이터는 출처를 안다
             displays.append(("Godot", godot)); helpers.append(godot_bridge)
+        def dis_tick():                                            # 준비하는 동안에도 콘솔 요청에 응답한다 (접속, 생존 신호)
+            if dis_srv is not None:
+                dis_srv.poll(); dis_srv.after_events()
         if displays:
             if verbose:
                 print(f"{', '.join(n for n, _ in displays)} 시작 대기 중...")
-            bridge.wait_for_subscriber(count=len(displays), alive=lambda: all(p.poll() is None for _, p in displays))
+            bridge.wait_for_subscriber(count=len(displays), alive=lambda: all(p.poll() is None for _, p in displays), tick=dis_tick)
         if brain == "inproc":
             br = InprocBrain(sim, link)
         elif brain == "shm":
             br = ShmBrain(sim, link, scn_path, policy, log_dir)
         else:
             br = RosBrain(sim, link, scn_path, policy, remote, log_dir, bridge, viz=bool(viz))
+        if brain != "inproc" and getattr(sim.controller, "soil_monitor", None) is not None:
+            from control.soil_monitor import SoilMirror        # 별도 프로세스 두뇌의 무른 흙 알아채기 보고 -> 상태 보고·MOP
+            sim.soil_remote = SoilMirror()
         if sim.sensor_renderer is not None:
             from .rt_sensor import SensorWorker
             sensors[0] = SensorWorker(sim, workers=1 if lockstep else SENSOR_WORKERS)
@@ -788,6 +799,7 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
                       f"python -m control.ros_node  (시나리오 설정·정책·메시지 형식·화면 발행 여부는 /robot/brain_config로 받는다)")
             if time.monotonic() - t0 > (3600 if remote else 30):
                 raise RuntimeError("두뇌가 붙지 않았다")
+            dis_tick()
             time.sleep(0.05)
         if dis_srv is not None and dis.get("wait"):
             if verbose:
@@ -897,6 +909,9 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
                 "wake_us_max": round(float(wake.max()), 1), "compute_us_mean": round(float(comp.mean()), 1),
                 "compute_us_p99": round(float(np.percentile(comp, 99)), 1), "compute_us_max": round(float(comp.max()), 1),
                 "overruns": int(st.overruns)})
+        soil = getattr(sim, "soil_remote", None) or (br.node.soil_monitor if br.name == "inproc" else None)
+        if soil is not None:                                        # 무른 흙 알아채기 (로봇 쪽): 추정 침하, 경고, 멈춤
+            mop.update(soil.mop())
         if dis_srv is not None:
             mop["stopped_by_console"] = sim.stop_requested
         audit = None

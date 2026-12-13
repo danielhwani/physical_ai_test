@@ -141,10 +141,13 @@ class TerrainOverlayStream:
 
 
 def soil_monitor_status(sim):
-    """로봇 쪽 무른 흙 알아채기 (control/soil_monitor.py)의 상태 + 설피를 신었나. 같은 프로세스 보행기일 때만 (없으면 None)."""
-    mon = getattr(getattr(sim, "controller", None), "soil_monitor", None)
-    if mon is None or getattr(sim, "remote", None) is not None:
-        return None
+    """로봇 쪽 무른 흙 알아채기 (control/soil_monitor.py)의 상태 + 설피를 신었나 (없으면 None).
+    별도 프로세스 두뇌면 받은 보고로 다시 만든 sim.soil_remote (SoilMirror), 같은 프로세스면 보행기의 SoilMonitor."""
+    mon = getattr(sim, "soil_remote", None)
+    if mon is None:
+        mon = getattr(getattr(sim, "controller", None), "soil_monitor", None)
+        if mon is None or getattr(sim, "remote", None) is not None:
+            return None
     fs = getattr(sim, "foot_soil", None)
     return dict(mon.status(), shoe=(fs.worn if fs is not None and fs.shoe else None))
 

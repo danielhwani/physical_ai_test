@@ -51,7 +51,8 @@ def main():
                 _, vx, wz = pending.pop(0)
                 node.set_command(vx, wz)
             cmd = node.step(ls)
-            view.write_est(ls["t"], node.est, node.clock.cmd_f)                      # 진단용 (기록, 화면 정렬). 명령보다 먼저 써서 lockstep에서 빠지지 않게
+            view.write_est(ls["t"], node.est, node.clock.cmd_f,
+                           node.soil_monitor.report(ls["t"]) if node.soil_monitor is not None else None)                      # 진단용 (기록, 화면 정렬). 명령보다 먼저 써서 lockstep에서 빠지지 않게
             view.write_cmd(cmd)
     finally:
         if scans is not None:

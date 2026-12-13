@@ -1626,13 +1626,25 @@ python -m sim.runner scenarios/soft_shoe.yaml --godot     # 8초에 설피를 �
 - 단단한 땅의 오경보: `two_cars_cross` 출발 요철 최대 0.3 cm, 5 cm 자국 최대 2.6 cm (뒷발이 자국 안일 때), 3 cm 자국 1.7 cm. 모두 경고 없음.
   다만 5 cm 자국의 2.6 cm는 경고 기준 3 cm에 가깝다 (더 깊은 자국이면 잠깐 켜질 수 있다).
 - `soft_shoe` (설피 신고 걷다 8초에 벗고 13초에 신음, 13.5초에 운용자 출발 명령): 9.18초에 경고 (3.1 cm), 9.2초에 멈춤, 13.5초에 출발,
-  16.94초에 해제 (멈춰 선 동안 더 깊어진 구멍에서 나오는 데 걸림). 멈춰 서기 전에는 9.16초 경고, 15.66초 해제였다.
+  17.84초에 해제 (멈춰 선 동안 더 깊어진 구멍에서 나오는 데 걸림, 서 있는 동안 높이 보정 뒤). 멈춰 서기 전에는 9.16초 경고, 15.66초 해제였다.
 - **어디에 나오나**: Godot 화면 `SOFT SOIL - put on shoes?  sink 7.0 cm  shoe off` (멈춰 서 있으면 `HOLD (soft soil) - put on shoes,
   then send a move command`), RViz `SOFT_SOIL|sink=7.0cm|shoe=off` (멈추면 앞에 `HOLD|`), 콘솔 `[무른 흙에서 멈춤: shoe on 뒤 cmd로 다시 출발]`,
   DIS 콘솔 주기 보고 `무른 흙! 발 7.0 cm 빠짐 (shoe on?) 설피 벗음` (운용자가 `shoe on`), MOP `soil_sink_est_mean_m`,
   `soil_sink_est_max_m`, `soil_alerts` (시각, soft/clear, cm). 상태 보고 `/sim/status`의 `soil_monitor` {sink_cm, alert, shoe}.
-- 같은 프로세스 보행기일 때만 상태에 나온다 (`--controller-node`, `sim.rt_link`의 별도 프로세스 두뇌 shm·ros면 아직 없음). 시험: `conformance/test_perception.py`
-  `test_soil_monitor_estimates_sink_and_alerts`.
+- **별도 프로세스 두뇌에서도** (2026-12-13): 알아채기와 멈춰 서기는 두뇌 안에서 돈다. 두뇌가 별도 프로세스면 짧은 보고
+  (`SoilMonitor.report`: 시각, 침하, 경고, 멈춤)를 보내고, 관리 프로세스가 `SoilMirror`로 상태 보고와 MOP를 다시 만든다.
+
+  | 두뇌 | 보내는 길 |
+  |---|---|
+  | `sim.rt_link` inproc, `sim.runner` | 같은 프로세스라 보행기의 `SoilMonitor`를 그대로 |
+  | `sim.rt_link --brain shm` | 공유 메모리 `Estimate`에 `soil_sink`, `soil_flags` (비트 0 있음, 1 경고, 2 멈춤). 규약 판 16 |
+  | `sim.rt_link --brain ros`, `sim.runner --controller-node` | 토픽 `/control/soil` (JSON 문자열, 10 Hz + 경고·멈춤이 바뀔 때 바로). `typed`/`json` 메시지 형식과 상관없다 (전용 메시지를 바꾸지 않으려고) |
+
+  lockstep `soft_shoe`에서 inproc, shm, ros, `sim.runner --controller-node`의 경고 (9.18 / 17.84초)와 멈춤·출발 (9.2 / 13.5초) 시각이 같다.
+  다시 만든 기록의 깊이 값은 한 보고 늦어 조금 다르고 (멈출 때 3.1 대 3.7 cm), 저절로 출발 (`go_clear`)도 `go`로 적힌다.
+  이전에는 `sim.rt_link`이면 inproc이어도 MOP에 무른 흙 기록이 빠졌다 (같이 고침).
+  시험: `conformance/test_perception.py` `test_soil_monitor_estimates_sink_and_alerts`, `conformance/test_rt_core.py`
+  `test_soil_monitor_reports_from_remote_brains`.
 
 **무엇을 라이브러리가 하고 무엇을 직접 만들었나** (`foot_soil`): MuJoCo는 단단한 물체끼리의 접촉·마찰을 푸는 엔진이라 흙이 눌려 파이고
 모양이 남는 변형 지면은 계산하지 않는다. Chrono SCM은 흙을 아래로 쏜 광선으로만 봐서 흙 속을 옆·위로 지나가는 저항이 없다.
@@ -1930,6 +1942,37 @@ python -m sim.rt_link scenarios/flat_trot.yaml --set foot_soil.preset=soft --loc
 
 실행 중인 시뮬레이터에 운용자가 이벤트(로봇 이동 명령, 지형 변경, 고장 주입, 개체 투입, 흙 상태, 실행 제어)를 넣는 콘솔이다.
 봉투와 핸드셰이크는 [DIS_test](https://github.com/danielhwani/DIS_test)(SIMAN-R 프로토타입)의 것을 그대로 쓴다.
+
+**콘솔을 띄우는 때** (2026-12-13): 시뮬레이터는 준비하는 동안 (Godot·RViz 창이 뜨기를, 두뇌 노드가 붙기를 기다리는 10~30초)에도
+콘솔 요청에 응답한다. 그래서 터미널 1을 띄우자마자 콘솔을 띄워도 된다. 전에는 이 동안 응답하지 않아 콘솔이 접속 요청을 세 번
+다시 보내고 "포기 (응답 없음)"으로 끝났다 (`sim.rt_link`는 창과 두뇌를 기다린 뒤에야 받았고, `sim.runner`는 콘솔이 붙은 뒤 창과 두뇌 노드를
+기다리는 동안 생존 신호를 받지 못했다). `Ros2StreamPublisher.wait_for_subscriber(tick=...)`와 두뇌 대기 루프에서 0.05초마다 콘솔을 처리한다.
+그래도 "포기 (응답 없음)"이면 터미널 1을 `--dis-port 3000` 없이 띄운 것이다 (그러면 콘솔 없이 바로 시작하고 아무도 UDP 3000을 듣지 않는다.
+확인: `ss -ulpn | grep :3000`). 콘솔 주소는 `--sim 127.0.0.1:3000`으로 준다 (위치 인자로 주면 "unrecognized arguments").
+
+**`dis>`에 넣는 명령** (전체는 `help`). 좌표는 세계 좌표 m (원점 = 로봇 출발점, +x = 처음 바라본 방향).
+끝에 `@T`면 시뮬레이션 시각 T에, `@+S`면 지금부터 S초 뒤에, 없으면 바로.
+
+| 종류 | 명령 |
+|---|---|
+| 이동 | `cmd <vx> [yaw_rate]` (예: `cmd 0.3`, `cmd 0.3 0.5`), `stop` (= `cmd 0 0`) |
+| 지형 | `rut <x> [폭] [깊이]`, `ridge <x> [폭] [높이]`, `bump <x> <y> [높이] [반지름]`, `patch <JSON>`, `ahead rut|ridge|bump <앞> ...` (로봇 정면 기준) |
+| 고장 | `fault lidar <초>`, `fault link <초> [damp]`, `fault imu <초> [gyro=..] [att=..]`, `fault battery <초> [비율]`, `clear <이름>` |
+| 흙·설피 | `soil <hard|firm|soft|mud>`, `shoe on` / `shoe off` (시나리오 `foot_soil.shoe`가 있을 때, 각 발이 다음에 디딜 때부터) |
+| 개체 | `spawn [속도]`, `spawn ahead [간격] [속도]`, `despawn` (Chrono 차), `spawn <이름>` / `remove <이름>` (별도 프로세스 차), `drone on` / `drone off` |
+| 실행 | `freeze` / `resume`, `end` (종료·기록 저장), `release` / `take` (제어권) |
+| 보기 | `status` (마지막 주기 보고: 시각, 위치, 명령, 고장, 차, 무른 흙 침하·경고·멈춤, 설피), `watch` (1초마다 계속), `help`, `quit` |
+
+설피 시험 예 (`python -m sim.rt_link scenarios/soft_shoe_console.yaml --brain ros --godot --dis-port 3000 --dis-wait`):
+```
+dis> cmd 0.3          # 출발 (설피 신고 서서 시작)
+dis> shoe off         # 1~2초 뒤 로봇이 무른 흙을 알아채고 멈춰 선다
+dis> status           # ... 무른 흙! 발 3.x cm 빠짐 (shoe on?) 설피 벗음  [무른 흙에서 멈춤: shoe on 뒤 cmd로 다시 출발]
+dis> shoe on
+dis> cmd 0.3          # 다시 출발 (출발 명령이 있어야 걷는다)
+dis> ahead rut 1.5    # 앞 1.5 m에 자국을 만들어 넘어 보기
+dis> end
+```
 
 ```bash
 # 터미널 1: 시뮬레이터 (--dis-port를 주면 실시간으로 돈다. --dis-wait: 콘솔이 접속할 때까지 시작하지 않음)
@@ -2434,7 +2477,7 @@ cmake --build build/rt
   달라진다. 이 둘 덕분에 `--lockstep`이 `sim.runner`와 비트 단위로 같다.
 - **필요한 것**: 시스템 `cmake`와 C++ 컴파일러 (g++), mj_ros 환경을 켠 상태 (맞는 MuJoCo를 찾도록).
 - **다시 빌드할 때**: C++ 코드 (`rt/rt_core.cpp`, `rt/shm_layout.h`)가 바뀌었을 때 (`git pull` 뒤 포함). 안 하면 시작할 때
-  "공유 메모리 규약이 다르다 (version ...)" 오류가 난다 (`rt/shm.py`와 코어의 규약 판이 맞아야 한다. 지금 15).
+  "공유 메모리 규약이 다르다 (version ...)" 오류가 난다 (`rt/shm.py`와 코어의 규약 판이 맞아야 한다. 지금 16).
 
 **실행기 고르기: `sim.runner`, `sim.rt_link`, `sim.rt_link --lockstep`**. 시나리오와 `--set` 옵션은 둘 다 같다.
 

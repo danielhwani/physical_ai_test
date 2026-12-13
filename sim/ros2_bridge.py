@@ -120,14 +120,21 @@ class Ros2StreamPublisher:
         self.terrain_stream = TerrainPatchStream(terrain)
         self.pub_terrain.publish(String(data=json.dumps(self.terrain_stream.full())))
 
-    def wait_for_subscriber(self, topic="/tf", count=1, timeout=30.0, alive=lambda: True):
-        """렌더러 같은 구독자가 count개 붙을 때까지 대기 (늦게 켜져 시작 장면을 놓치지 않도록)."""
+    def wait_for_subscriber(self, topic="/tf", count=1, timeout=30.0, alive=lambda: True, tick=None):
+        """렌더러 같은 구독자가 count개 붙을 때까지 대기 (늦게 켜져 시작 장면을 놓치지 않도록).
+        tick: 기다리는 동안 0.05초마다 부를 함수 (예: DIS 콘솔 요청 처리. 창이 뜨는 10~30초 동안 콘솔이 응답을 못 받아 포기했다)."""
+        def pause(s):
+            end = time.time() + s
+            while time.time() < end:
+                if tick is not None:
+                    tick()
+                time.sleep(0.05)
         t0 = time.time()
         while time.time() - t0 < timeout and alive():
             if self.node.count_subscribers(topic) >= count:
-                time.sleep(1.0)          # 구독 후 표시 준비 여유
+                pause(1.0)               # 구독 후 표시 준비 여유
                 return True
-            time.sleep(0.2)
+            pause(0.2)
         return False
 
     def publish_overlay(self, patch):
@@ -225,6 +232,9 @@ class Ros2StreamPublisher:
         self.node.create_subscription(self.codec.Cmd, "/robot/low_cmd", self._on_low_cmd, 10)
         # 알고리즘의 상태 추정 (진단용). 판정자(러너)가 참값과 비교해 추정 오차 MOP를 남긴다
         self.node.create_subscription(self.codec.Est, "/control/estimate", self._on_estimate, 10)
+        # 무른 흙 알아채기 보고 (두뇌 control/soil_monitor.py SoilMonitor.report, JSON). 받은 순서대로 쌓아 두고 take_soil로 꺼낸다
+        self.soil_reports = []
+        self.node.create_subscription(self._String, "/control/soil", self._on_soil, 50)
 
     def _on_low_cmd(self, msg):
         cmd = self.codec.cmd(msg)
@@ -240,6 +250,14 @@ class Ros2StreamPublisher:
 
     def _on_estimate(self, msg):
         self.latest_est = self.codec.est(msg); self._rx += 1
+
+    def _on_soil(self, msg):
+        self.soil_reports.append(json.loads(msg.data))
+
+    def take_soil(self):
+        """받은 무른 흙 보고들 (받은 순서), 꺼내면 비운다."""
+        out, self.soil_reports = self.soil_reports, []
+        return out
 
     def publish_low_state(self, ls):
         """로봇 상태: 알고리즘용 전체 (go2_rt_msgs/LowState 또는 JSON) + 표준 도구용 Imu, JointState (측정값)."""

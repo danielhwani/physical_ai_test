@@ -633,6 +633,10 @@ def run(args):
 
     viewer = bridge = None
     displays, helpers = [], []   # 창(닫으면 시험 종료) / 보조 프로세스(끝나면 정리)
+
+    def dis_tick():              # 창·두뇌 노드를 기다리는 동안에도 콘솔 요청에 응답한다 (접속, 생존 신호)
+        if getattr(sim, "dis", None) is not None:
+            sim.dis.poll(); sim.dis.after_events()
     pause = PauseControl(paused=args.start_paused)
     if args.view:
         before = set(threading.enumerate())
@@ -674,18 +678,21 @@ def run(args):
             # 보행 알고리즘을 별도 노드로: 로봇 상태 토픽만 보고 관절 명령 토픽을 낸다 (실제 탑재 소프트웨어 형태)
             bridge.enable_robot_io()
             sim.remote = bridge
+            if getattr(sim.controller, "soil_monitor", None) is not None:   # 노드의 무른 흙 알아채기 보고를 받아 상태·MOP로
+                from control.soil_monitor import SoilMirror
+                sim.soil_remote = SoilMirror()
             scn_path = out / "scenario_effective.yaml"         # --set 반영된 시나리오를 노드에도 그대로 넘긴다
             scn_path.write_text(yaml.safe_dump(scenario, allow_unicode=True, sort_keys=False))
             helpers.append(launch_controller_node(out, scn_path, args.policy, viz=True))   # 지형 인지일 때만 실제로 발행
             print("보행 알고리즘 노드 대기 중...")
-            if not bridge.wait_for_subscriber(topic="/robot/low_state"):
+            if not bridge.wait_for_subscriber(topic="/robot/low_state", tick=dis_tick):
                 print(f"보행 알고리즘 노드가 뜨지 않았다. 로그: {(out / 'controller_node.log').relative_to(ROOT)}")
         if displays:
             names = ", ".join(n for n, _ in displays)
             print(f"{names} 시작 대기 중...")
             # 창마다 /tf 구독자 하나 (RViz, MuJoCo 렌더러 어댑터)
             if not bridge.wait_for_subscriber(count=len(displays),
-                                              alive=lambda: all(p.poll() is None for _, p in displays)):
+                                              alive=lambda: all(p.poll() is None for _, p in displays), tick=dis_tick):
                 print(f"창이 뜨지 않았다. 로그: {out.relative_to(ROOT)}/*.log")
     if args.rt:
         os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(50))
@@ -787,6 +794,9 @@ def run(args):
             v_true = d.xmat[sim.base_id].reshape(3, 3).T @ d.qvel[:3]
             truth_hist[round(d.time, 6)] = (v_true, quat_to_yaw(d.qpos[3:7]))   # 다음 로봇 상태 시각의 참값
             est = sim.estimate()
+            if getattr(sim, "soil_remote", None) is not None:
+                for r in sim.remote.take_soil():
+                    sim.soil_remote.update(r)
             ref = truth_hist.get(round(est["t"], 6)) if est else None
             if ref is not None:
                 yaw_err = (est["yaw"] - ref[1] + np.pi) % (2 * np.pi) - np.pi
@@ -899,7 +909,7 @@ def run(args):
     if guard is not None:                     # 차 감시 (로봇 쪽): 선 횟수, 기다린 시간, 서고 다시 걸은 시각 (점 수)
         mop["guard_holds"], mop["guard_hold_s"] = guard.holds, round(guard.hold_s, 2)
         mop["guard_events"] = guard.events
-    soilmon = getattr(sim.controller, "soil_monitor", None) if sim.remote is None else None
+    soilmon = getattr(sim.controller, "soil_monitor", None) if sim.remote is None else getattr(sim, "soil_remote", None)
     if soilmon is not None:                   # 무른 흙 알아채기 (로봇 쪽): 추정 침하, 경고 켜짐/꺼짐 (시각, 종류, cm)
         mop.update(soilmon.mop())
     unstuck = getattr(getattr(sim.controller, "ctrl", None), "unstuck", None) if sim.remote is None else None

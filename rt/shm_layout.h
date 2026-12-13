@@ -9,7 +9,7 @@
 namespace rtshm {
 
 constexpr uint32_t MAGIC = 0x47324F52;   // "RO2G"
-constexpr uint32_t VERSION = 15;
+constexpr uint32_t VERSION = 16;
 constexpr int NJ = 12;
 constexpr int NQ = 19, NV = 18;           // Go2 (자유 관절 + 12)
 constexpr int NOISE_DIM = 36;             // sensors/proprio.py ProprioSensors.NOISE_DIM
@@ -94,6 +94,8 @@ struct Estimate {                         // 별도 프로세스 두뇌 -> 관�
   double t;                               // 추정에 쓴 로봇 상태 시각
   double v_body[3], yaw, contacts[4], pos[3];
   double cmd[2];                          // 두뇌가 쓰는 명령 (가속 제한 뒤 vx, yaw_rate)
+  double soil_sink;                       // 무른 흙 알아채기 (control/soil_monitor.py): 추정 침하 (m, 모르면 NaN)
+  uint32_t soil_flags, pad;               // 비트 0: 알아채기 있음, 1: 경고, 2: 멈춰 서 있음
 };
 
 struct OpEntry {                          // 운용자 이동 명령: 상태 시각 t 이후 첫 로봇 상태부터 적용 (/cmd_vel_stamped와 같은 뜻)

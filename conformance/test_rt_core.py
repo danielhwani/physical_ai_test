@@ -388,6 +388,31 @@ def test_foot_soil_matches_runner():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_soil_monitor_reports_from_remote_brains():
+    """무른 흙 알아채기 (control/soil_monitor.py)는 두뇌 안에서 돈다. 별도 프로세스 두뇌 (shm: 공유 메모리 Estimate, ros: /control/soil)도
+    보고를 보내 관리 프로세스가 상태 보고와 MOP (경고 켜짐/꺼짐, 멈춤/출발 시각)를 같은 프로세스 두뇌와 같게 다시 만든다 (lockstep)."""
+    import shutil
+    import tempfile
+    scn = yaml.safe_load((ROOT / "scenarios/soft_shoe.yaml").read_text())
+    scn["duration"] = 15.0                                # 9.2초 멈춤, 13.5초 출발까지
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        res = {}
+        for brain in ("inproc", "shm", "ros"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                mop, _ = rt_link.run(dict(scn), lockstep=True, verbose=False, brain=brain, out_dir=tmp / brain)
+            res[brain] = json.loads(json.dumps({k: mop.get(k) for k in ("soil_alerts", "soil_hold_events", "fell")}))
+        base = res["inproc"]
+        assert [k for _, k, _ in base["soil_hold_events"]] == ["hold", "go"] and not base["fell"], base
+        for brain in ("shm", "ros"):
+            r = res[brain]
+            assert [a[:2] for a in r["soil_alerts"]] == [a[:2] for a in base["soil_alerts"]], (brain, r, base)
+            assert [h[:2] for h in r["soil_hold_events"]] == [h[:2] for h in base["soil_hold_events"]], (brain, r, base)
+        print(f"    무른 흙 경고·멈춤 (inproc = shm = ros): {base['soil_alerts']}, {base['soil_hold_events']}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_chrono_matches_runner():
     import shutil
     import tempfile
