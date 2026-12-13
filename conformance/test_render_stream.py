@@ -308,6 +308,47 @@ def test_drone_follows_and_streams():
     assert name == BODY and np.allclose(pos, dr.pos) and np.isclose(np.linalg.norm(quat), 1.0)
 
 
+def test_shoe_shown_and_hidden():
+    """설피 (foot_soil.shoe): 발마다 원판 바디가 렌더 스트림 장면 목록에 나오고, 신은 동안은 발 구 바닥에, 벗으면 땅속 깊이 (안 보임).
+    설피가 없으면 장면 목록에 없다."""
+    import contextlib
+    import io
+
+    import yaml
+    from sim.runner import Simulation
+    scn = yaml.safe_load((ROOT / "scenarios/soft_shoe.yaml").read_text())
+    scn["duration"] = 9.0
+    sim = Simulation(scn)
+    try:
+        src = sim.render_source
+        bodies = src.manifest_bodies()
+        names = ["shoe_" + n for n in sim.spec["robot"]["feet"]]
+        assert [b["name"] for b in bodies] == names and all(b["entity"] == "shoe" for b in bodies), bodies
+        assert all((ROOT / b["visuals"][0]["mesh"]).exists() for b in bodies)
+        with contextlib.redirect_stdout(io.StringIO()):
+            while sim.data.time < 3.0:                          # 신음
+                sim.step_control()
+        fs = sim.foot_soil
+        poses = src.stream_poses()
+        for (n, p, q), g in zip(poses, sim.foot_ids):
+            foot = sim.data.geom_xpos[g]
+            assert np.allclose(p[:2], foot[:2]) and np.isclose(p[2], foot[2] - fs.r + 0.5 * fs.shoe["thickness"]), (n, p, foot)
+        with contextlib.redirect_stdout(io.StringIO()):
+            while sim.data.time < 8.5:                          # 8초에 벗음
+                sim.step_control()
+        assert all(p[2] < -50 for _, p, _ in src.stream_poses())
+    finally:
+        sim.close()
+    bare = yaml.safe_load((ROOT / "scenarios/soft_shoe.yaml").read_text())
+    bare["foot_soil"].pop("shoe")
+    bare["events"] = [e for e in bare["events"] if e["action"] != "set_shoe"]
+    sim = Simulation(bare)
+    try:
+        assert sim.render_source is None
+    finally:
+        sim.close()
+
+
 def test_godot_bridge_points():
     """Godot 중계기 점군: 센서 좌표계 PointCloud2 + world -> 센서 TF를 월드 좌표로 바꾸고, 높이 색은 낮을수록 파랑."""
     import mujoco

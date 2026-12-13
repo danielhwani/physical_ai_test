@@ -198,10 +198,11 @@ class Simulation:
     def render_source(self):
         """MuJoCo 밖 물리엔진 바디의 출처 (렌더 스트림과 센서 장면에 넣는다): 같은 프로세스 Chrono 또는 별도 프로세스 차."""
         outside = self.cosim if self.cosim is not None else self.fleet
-        if self.drone is None:
+        shoe = self.foot_soil.shoe_visual() if self.foot_soil is not None else None   # 설피 (화면 전용)
+        if self.drone is None and shoe is None:
             return outside
         from .drone import RenderSources
-        return RenderSources([outside, self.drone])
+        return RenderSources([outside, self.drone, shoe])
 
     def _build_sensors(self):
         from viz.sensor_renderer import SensorRenderer

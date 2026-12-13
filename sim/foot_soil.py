@@ -482,6 +482,11 @@ class FootSoil:
     def contacts(self):
         return self.fn > 0
 
+    # ---- 화면: 설피 (렌더 스트림의 MuJoCo 밖 바디, sim/drone.py RenderSources와 같은 모양) ----
+    def shoe_visual(self):
+        """설피를 신을 수 있으면 화면용 바디 출처 (발마다 납작한 원판), 아니면 None. 물리·센서에는 안 들어간다."""
+        return ShoeVisual(self) if self.shoe else None
+
     def mop(self):
         """디딤 통계 (끝난 디딤 기준): 침하(발자국 깊이)와 디딘 자리에서 미끄러진 거리. 합계로 세어 C++ 코어와 같다."""
         plow = {"plow_work_j": round(self.plow_work, 2), "plow_work_up_j": round(self.plow_work_up, 2)}
@@ -497,3 +502,38 @@ class FootSoil:
             return {"foot_sink_mean_m": None, "foot_sink_max_m": None, "foot_slip_mean_m": None, **plow}
         return {"foot_sink_mean_m": round(self.sink_sum / self.stance_n, 4), "foot_sink_max_m": round(self.sink_max, 4),
                 "foot_slip_mean_m": round(self.slip_sum / self.stance_n, 4), **plow}
+
+
+class ShoeVisual:
+    """설피 화면 표시: 발마다 원판 바디 "shoe_<발 이름>". 원판 바닥은 발 구 바닥 (흙 계산과 같다). 벗으면 땅속 깊이 둔다
+    (매니페스트는 그대로, 렌더러에 안 보임. 드론 끄기와 같은 방식). Godot, RViz가 그린다 (MuJoCo 화면에는 없다)."""
+
+    def __init__(self, fs):
+        from pathlib import Path
+
+        from .drone import _disc, _write_obj
+        self.fs = fs
+        R, T = fs.shoe["radius"], fs.shoe["thickness"]
+        root = Path(__file__).resolve().parent.parent
+        mesh = root / f"build/scene_meshes/shoe/shoe_r{R * 1000:.0f}_t{T * 1000:.0f}.obj"
+        mesh.parent.mkdir(parents=True, exist_ok=True)
+        if not mesh.exists():
+            _write_obj(mesh, _disc(R, T, n=28))
+        rel = mesh.relative_to(root).as_posix()
+        self.names = ["shoe_" + n for n in fs.sim.spec["robot"]["feet"]]
+        self.visual = [{"mesh": rel, "pos": [0, 0, 0], "quat": [0, 0, 0, 1], "rgba": [0.18, 0.32, 0.55, 1.0]}]   # 짙은 파랑
+
+    def manifest_bodies(self):
+        return [{"name": n, "physics_source": "kinematic", "entity": "shoe", "visuals": self.visual} for n in self.names]
+
+    def stream_poses(self):
+        fs, q = self.fs, np.array([0.0, 0.0, 0.0, 1.0])
+        out = []
+        for n, g in zip(self.names, fs.feet):
+            if fs.worn:
+                x, y, z = (float(v) for v in fs.sim.data.geom_xpos[g])
+                out.append((n, np.array([x, y, z - fs.r + 0.5 * fs.shoe["thickness"]]), q))
+            else:
+                out.append((n, np.array([0.0, 0.0, -100.0]), q))
+        return out
+
