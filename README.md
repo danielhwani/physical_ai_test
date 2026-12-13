@@ -2356,6 +2356,44 @@ python -m sim.rt_link scenarios/dis_chrono.yaml --dis-port 3000 --dis-wait --bra
 python conformance/test_rt_core.py                             # 규약 일치, 물리 비트 동일, 닫힌 고리 동일, 두뇌 연결 방식·고장, 실시간
 ```
 
+**빌드: `python -m sim.rt_link --build`가 하는 일** (2026-12-13 정리). cmake 호출이 `sim/rt_link.py`의 `build()`에 그대로 적혀 있다:
+
+```python
+def build():
+    mj_dir = os.path.dirname(mujoco.__file__)          # mj_ros 환경의 mujoco pip 패키지 폴더
+    subprocess.run(["cmake", "-S", "rt", "-B", "build/rt", f"-DMUJOCO_DIR={mj_dir}"], ...)   # 1. 설정
+    subprocess.run(["cmake", "--build", "build/rt"], ...)                                       # 2. 컴파일
+```
+
+1. 설정 (`cmake -S rt -B build/rt`): `rt/CMakeLists.txt`를 읽어 `build/rt/`에 빌드 파일 (Makefile)을 만든다. `MUJOCO_DIR`로 Python이 쓰는
+   바로 그 MuJoCo 패키지 폴더를 넘긴다.
+2. 컴파일 (`cmake --build build/rt`): `rt/rt_core.cpp` -> 실행 파일 `build/rt/rt_core`. 이후에는 바뀐 파일만 다시 컴파일한다.
+
+직접 하려면 (같은 일, MuJoCo 경로만 손으로):
+```bash
+cmake -S rt -B build/rt -DMUJOCO_DIR=$(python -c "import mujoco, os; print(os.path.dirname(mujoco.__file__))")
+cmake --build build/rt
+./build/rt/rt_core --layout | head -5     # 확인: 공유 메모리 배치 JSON이 나오면 됨
+```
+
+`rt/CMakeLists.txt`가 정하는 것:
+
+| 줄 | 뜻 |
+|---|---|
+| `add_executable(rt_core rt_core.cpp)` | 실행 파일 `rt_core`를 이 파일 하나로 |
+| `target_include_directories(... ${MUJOCO_DIR}/include)` | MuJoCo 헤더 (`mujoco.h`)를 pip 패키지 안에서 |
+| `file(GLOB MUJOCO_LIB "${MUJOCO_DIR}/libmujoco.so.*")` + `target_link_libraries(...)` | pip 패키지의 `libmujoco.so`에 링크. 실시간 공유 메모리 (`rt`), 스레드 (`pthread`)도 |
+| `BUILD_RPATH "${MUJOCO_DIR}"` | 실행할 때 그 폴더에서 libmujoco를 찾도록 경로를 박아 둔다 (환경변수 불필요) |
+| `-O2 -ffp-contract=off` | 최적화는 하되 곱셈·덧셈을 한 번에 하는 FMA 합치기는 금지 |
+| `CMAKE_BUILD_TYPE Release` | 기본은 최적화 빌드 |
+
+- **왜 pip 패키지의 MuJoCo인가**: Python 러너와 C++ 코어가 같은 MuJoCo 라이브러리 파일을 써야 같은 입력에 같은 물리가 나온다 (버전이나 빌드가
+  다르면 미세하게 달라진다). `-ffp-contract=off`도 같은 이유다: numpy는 `a*b + c`를 두 번에 나눠 계산하는데 컴파일러가 FMA로 합치면 반올림이
+  달라진다. 이 둘 덕분에 `--lockstep`이 `sim.runner`와 비트 단위로 같다.
+- **필요한 것**: 시스템 `cmake`와 C++ 컴파일러 (g++), mj_ros 환경을 켠 상태 (맞는 MuJoCo를 찾도록).
+- **다시 빌드할 때**: C++ 코드 (`rt/rt_core.cpp`, `rt/shm_layout.h`)가 바뀌었을 때 (`git pull` 뒤 포함). 안 하면 시작할 때
+  "공유 메모리 규약이 다르다 (version ...)" 오류가 난다 (`rt/shm.py`와 코어의 규약 판이 맞아야 한다. 지금 14).
+
 **실행기 고르기: `sim.runner`, `sim.rt_link`, `sim.rt_link --lockstep`**. 시나리오와 `--set` 옵션은 둘 다 같다.
 
 | | `python -m sim.runner` | `python -m sim.rt_link` (기본) | `python -m sim.rt_link --lockstep` |
