@@ -131,6 +131,12 @@ class RtLink:
             for k, (x0, y0, x1, y1, idx) in enumerate(fs.regions):
                 sc.region[k][:] = (x0, y0, x1, y1)
                 sc.region_soil[k] = idx
+            if fs.shoe:                           # 설피: 원판용 표와 크기 (sim/foot_soil.py와 같은 계산을 코어가 한다)
+                sc.shoe, sc.shoe_worn = 1, int(fs.worn)
+                sc.shoe_radius, sc.shoe_thickness = fs.shoe["radius"], fs.shoe["thickness"]
+                for k, sd in enumerate(fs.soils):
+                    sc.p_coef_shoe[k] = sd["p_coef_shoe"]
+                    sc.f_tab_shoe[k][:n], sc.a_tab_shoe[k][:n] = sd["f_tab_shoe"], sd["a_tab_shoe"]
         s.ctl.torque_scale = 1.0
         self.noise_n = 0
         self.fill_noise(R.NOISE_RING // 2)
@@ -155,6 +161,18 @@ class RtLink:
         u.apply_step, u.idx = apply_step, idx
         u.damping_r, u.bekker_n, u.friction, u.p_coef = sd["damping_r"], sd["n"], sd["friction"], sd["p_coef"]
         u.z_tab[:n], u.f_tab[:n], u.a_tab[:n] = sd["z_tab"], sd["f_tab"], sd["a_tab"]
+        if "f_tab_shoe" in sd:
+            u.p_coef_shoe = sd["p_coef_shoe"]
+            u.f_tab_shoe[:n], u.a_tab_shoe[:n] = sd["f_tab_shoe"], sd["a_tab_shoe"]
+        u.seq = s + 2
+        return s + 2
+
+    def send_shoe(self, worn, apply_step):
+        """무른 흙: 실행 중 설피 신기 / 벗기 (apply_step 스텝 시작부터)."""
+        u = self.shm.shoe_update
+        s = u.seq
+        u.seq = s + 1
+        u.apply_step, u.worn = apply_step, int(bool(worn))
         u.seq = s + 2
         return s + 2
 
@@ -340,14 +358,12 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
         scn_dict = scenario if isinstance(scenario, dict) else load_yaml(scenario)
         map_proc = launch_map_server(out_dir or ROOT / "build/rt", base=prepare_base(scn_dict, map_base))
     sim = Simulation(scenario, policy=policy, variant=variant, map_client="sim" if map_proc is not None else None)
-    supported = ("set_command", "add_patch", "inject_fault", "clear_fault", "create_entity", "remove_entity", "set_soil", "map_write")
+    supported = ("set_command", "add_patch", "inject_fault", "clear_fault", "create_entity", "remove_entity", "set_soil", "set_shoe",
+                 "map_write")
     unsupported = [e["action"] for e in sim.events if e["action"] not in supported]
     if unsupported:
         sim.close()
         raise SystemExit(f"실시간 코어 경로가 지원하지 않는 이벤트: {unsupported}")
-    if sim.foot_soil is not None and sim.foot_soil.shoe:
-        sim.close()
-        raise SystemExit("foot_soil.shoe (설피)는 아직 sim.runner 전용이다 (C++ 코어의 흙 계산에는 없다). sim.runner로 돌린다")
     if sim.link_jitter is not None:
         sim.close()
         raise SystemExit("control_link의 통계적 지연(late_probability, extra_steps_probs, drop_probability)은 sim.runner lockstep 전용이다. "
@@ -440,8 +456,12 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
                 if sim.foot_soil is not None:
                     sd = sim.foot_soil.set_base_soil(e["soil"], e.get("preset", "custom"))
                     pending_apply.append(("soil", link.send_soil(0, sd, step_next), step_next))
+            elif e["action"] == "set_shoe":                       # 설피 신기 / 벗기 (sim.runner와 같다. 화면·MOP는 코어 상태를 비춘다)
+                sim.foot_soil.set_shoe(e["worn"], t_next)
+                link.send_shoe(e["worn"], step_next)
             if verbose:
                 print(f"[t={t_next:6.2f}] event: {e['action']}" + (f" {e.get('fault', '')}" if "fault" in e else "")
+                      + ((" on" if e["worn"] else " off") if e["action"] == "set_shoe" else "")
                       + (f"  (DIS {e['request']})" if e.get("source") == "dis" else ""))
             sim.last_event = (e["t"], e["action"] + (f" {e['fault']}" if "fault" in e else ""))
         for e in [e for e in inflight if e["t"] <= t_next + 1e-9]:      # 두뇌가 이 상태부터 적용한다
@@ -584,12 +604,14 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
         fs, shm = sim.foot_soil, link.shm
         while k_stamp[0] < shm.stamp_head:
             st = shm.stamp[k_stamp[0] % R.STAMP_RING]
-            fs.add_display_stamp(st.x, st.y, st.zp)
+            fs.add_display_stamp(st.x, st.y, st.zp, st.radius if st.radius > 0 else None)
             k_stamp[0] += 1
         for i in range(4):
             fs.on[i], fs.zp[i], fs.xy[i] = bool(e.soil_on >> i & 1), e.soil_zp[i], [e.soil_xy[2 * i], e.soil_xy[2 * i + 1]]
         fs.stance_n, fs.sink_sum, fs.sink_max, fs.slip_sum = int(e.stance_n), e.sink_sum, e.sink_max, e.slip_sum
         fs.plow_work, fs.plow_work_up = e.plow_work, e.plow_work_up
+        if fs.shoe:
+            fs.worn = bool(e.shoe_worn)
         fs.n_by[:] = [int(e.n_by[k]) for k in range(len(fs.soils))]
         fs.sink_by[:] = [e.sink_by[k] for k in range(len(fs.soils))]
     odom_offset = [None]

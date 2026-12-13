@@ -218,8 +218,7 @@ class DisScenarioServer:
             return self._reject(h, key, "DENIED", "NO_CHRONO", "개체는 Chrono 시나리오에서만 (예: scenarios/dis_chrono.yaml)")
         fs = getattr(self.sim, "foot_soil", None)
         if p.type == P.SET_SHOE and (fs is None or not fs.shoe):
-            return self._reject(h, key, "DENIED", "NO_SHOE", "설피는 무른 흙 시나리오에 foot_soil.shoe (설피 크기)가 있을 때만 "
-                                                             "(sim.runner. C++ 코어 sim.rt_link는 아직 설피가 없다)")
+            return self._reject(h, key, "DENIED", "NO_SHOE", "설피는 무른 흙 시나리오에 foot_soil.shoe (설피 크기)가 있을 때만")
         if p.type == P.SET_SOIL and cosim is None and getattr(self.sim, "foot_soil", None) is None:
             return self._reject(h, key, "DENIED", "NO_SOIL", "흙은 Chrono 시나리오나 무른 흙(foot_soil) 시나리오에서만 "
                                                              "(예: scenarios/dis_chrono.yaml, scenarios/soil_strip.yaml)")

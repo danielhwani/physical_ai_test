@@ -1526,8 +1526,16 @@ events:
 놓이고, 벗으면 땅속 깊이 둔다 (안 보임). Godot와 RViz가 그린다. MuJoCo 화면에는 없고, LiDAR와 물리에도 안 들어간다.
 시험: `conformance/test_render_stream.py` `test_shoe_shown_and_hidden`.
 
-*한계*: C++ 실시간 코어 (`sim.rt_link`)의 흙 계산에는 아직 없다 (설정이 있으면 알리고 멈춘다). 설피 무게, 발목에서의 각도,
-흙이 원판 위에 쌓이는 것은 넣지 않았다.
+*C++ 실시간 코어* (2026-12-13, 처음에는 `sim.runner` 전용으로 두고 미뤘다가 넣었다): `rt/rt_core.cpp` `FootSoil`이 같은 계산을
+같은 연산 순서로 한다. 공유 메모리 규약 (`rt/shm_layout.h`, `rt/shm.py`, 판 13 -> 14)에 설피 크기·처음 상태와 흙마다 설피용
+지지력 표·쟁기질 계수 (`SoilConfig`), 흙 바꾸기 때 설피용 표 (`SoilUpdate`), 실행 중 신기·벗기 (`ShoeUpdate`, 정한 스텝부터,
+흙 바꾸기와 같은 seqlock), 구멍 반지름 (`SoilStamp.radius`, 화면 발자국 모양), 그 스텝의 설피 상태 (`TruthEntry.shoe_worn`)를 더했다.
+`sim.rt_link`가 표를 넘기고 `set_shoe` 이벤트·콘솔 `shoe on/off`를 코어로 보내며, 화면 설피 원판과 MOP는 코어 상태를 비춘다.
+시험: `test_rt_core.py` `test_foot_soil_matches_runner`에 "설피 신고 걷다 3초에 벗고, 5초에 진흙으로 흙 바꾸고, 6초에 다시 신기"를
+더했다. C++ 코어 lockstep (inproc, shm 두뇌)과 `sim.runner`가 기록 전체와 MOP (침하, 쟁기질, `shoe_worn`, `shoe_events`)까지
+비트 단위로 같다. 실시간 (`python -m sim.rt_link scenarios/soft_shoe.yaml --brain shm`)도 넘어지지 않고 신기·벗기 기록이 남는다.
+
+*한계*: 설피 무게, 발목에서의 각도, 흙이 원판 위에 쌓이는 것은 넣지 않았다.
 
 **무른 흙 알아채기 (`control/soil_monitor.py`, 2026-12-13): 로봇이 "발이 빠진다"를 알리고 운용자가 설피를 신긴다**
 
@@ -1581,7 +1589,7 @@ python -m sim.runner scenarios/soft_shoe.yaml --godot     # 8초에 설피를 �
 - **어디에 나오나**: Godot 화면 `SOFT SOIL - put on shoes?  sink 7.0 cm  shoe off`, RViz `SOFT_SOIL|sink=7.0cm|shoe=off`,
   DIS 콘솔 주기 보고 `무른 흙! 발 7.0 cm 빠짐 (shoe on?) 설피 벗음` (운용자가 `shoe on`), MOP `soil_sink_est_mean_m`,
   `soil_sink_est_max_m`, `soil_alerts` (시각, soft/clear, cm). 상태 보고 `/sim/status`의 `soil_monitor` {sink_cm, alert, shoe}.
-- 같은 프로세스 보행기일 때만 상태에 나온다 (`--controller-node`면 아직 없음). 시험: `conformance/test_perception.py`
+- 같은 프로세스 보행기일 때만 상태에 나온다 (`--controller-node`, `sim.rt_link`의 별도 프로세스 두뇌 shm·ros면 아직 없음). 시험: `conformance/test_perception.py`
   `test_soil_monitor_estimates_sink_and_alerts`.
 
 **무엇을 라이브러리가 하고 무엇을 직접 만들었나** (`foot_soil`): MuJoCo는 단단한 물체끼리의 접촉·마찰을 푸는 엔진이라 흙이 눌려 파이고

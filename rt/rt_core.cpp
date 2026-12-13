@@ -132,6 +132,14 @@ double top_area(double h, double r) {
   return M_PI * t * t;
 }
 
+double shoe_front_area(double h, double r, double radius, double thickness) {   // sim/foot_soil.py shoe_front_area
+  return 2 * radius * std::min(std::max(h, 0.0), thickness) + front_area(h - thickness, r);
+}
+
+double shoe_top_area(double h, double radius, double thickness) {             // sim/foot_soil.py shoe_top_area
+  return h > thickness ? M_PI * radius * radius : 0.0;
+}
+
 struct FootSoil {
   SoilConfig c;                                           // 실행 중 흙 바꾸기(SoilUpdate)로 바뀐다
   const Config& cfg;
@@ -147,6 +155,8 @@ struct FootSoil {
   uint64_t n_by[MAX_SOILS] = {0, 0, 0, 0};
   bool any_plow = false;
   uint64_t soil_seq = 0;                                  // 마지막으로 반영한 흙 바꾸기 판
+  bool worn = false;                                      // 설피를 신었나 (c.shoe가 0이면 늘 false)
+  uint64_t shoe_seq = 0;                                  // 마지막으로 반영한 설피 신기·벗기 판
   SoilUpdate upd;                                         // 읽는 동안 쓸 임시 칸 (루프 안 할당 없음)
   PlasticMap plastic;
   std::vector<mjtNum> jac, ju, minv;
@@ -155,6 +165,7 @@ struct FootSoil {
   FootSoil(const Config& cfg_, mjModel* m_, mjData* d_, volatile Shm* shm_)
       : c(cfg_.soil), cfg(cfg_), m(m_), d(d_), shm(shm_), jac(3 * m_->nv), ju(m_->nv), minv(m_->nv) {
     for (int k = 0; k < c.n_soil; k++) any_plow = any_plow || c.p_coef[k] > 0;
+    worn = c.shoe && c.shoe_worn;
     for (int i = 0; i < 4; i++) {                         // 시작: 받침판을 발 아래 흙 표면에
       const double* p = d->geom_xpos + 3 * cfg.foot_geom[i];
       place(i, p[0], p[1], p[2] - c.r + 0.001);
@@ -174,9 +185,24 @@ struct FootSoil {
     std::memcpy(c.z_tab[i], upd.z_tab, sizeof(upd.z_tab));
     std::memcpy(c.f_tab[i], upd.f_tab, sizeof(upd.f_tab));
     std::memcpy(c.a_tab[i], upd.a_tab, sizeof(upd.a_tab));
+    c.p_coef_shoe[i] = upd.p_coef_shoe;
+    std::memcpy(c.f_tab_shoe[i], upd.f_tab_shoe, sizeof(upd.f_tab_shoe));
+    std::memcpy(c.a_tab_shoe[i], upd.a_tab_shoe, sizeof(upd.a_tab_shoe));
     any_plow = false;
     for (int j = 0; j < c.n_soil; j++) any_plow = any_plow || c.p_coef[j] > 0;
     soil_seq = s1;
+  }
+
+  void poll_shoe(int64_t k) {                             // 실행 중 설피 신기·벗기: 정한 스텝 시작부터 (같은 seqlock 규칙)
+    const volatile ShoeUpdate* u = &shm->shoe_update;
+    uint64_t s1 = u->seq;
+    if (!c.shoe || (s1 & 1) || s1 == shoe_seq || u->apply_step > k) return;
+    barrier();
+    int32_t w = u->worn;
+    barrier();
+    if (u->seq != s1) return;
+    worn = w != 0;
+    shoe_seq = s1;
   }
 
   int soil_at(double x, double y) const {                 // 지역 목록에서 나중에 맞는 지역의 흙, 없으면 기본 흙 0
@@ -209,19 +235,21 @@ struct FootSoil {
 
   void stamp(double x, double y, double z) {
     if (z <= 0) return;
+    const double R = worn ? c.shoe_radius : 0.0;           // 설피: 평평한 원 (sim/foot_soil.py _stamp)
     uint64_t h = shm->stamp_head;                          // 화면 발자국 (관리 프로세스가 읽는다)
     shm->stamp[h % STAMP_RING].x = x; shm->stamp[h % STAMP_RING].y = y; shm->stamp[h % STAMP_RING].zp = z;
+    shm->stamp[h % STAMP_RING].radius = R;
     barrier();
     shm->stamp_head = h + 1;
     const double r = c.r;
-    double a = z < r ? std::sqrt(std::max(2 * r * z - z * z, 0.0)) : r;
+    double a = worn ? R : (z < r ? std::sqrt(std::max(2 * r * z - z * z, 0.0)) : r);
     int64_t k = (int64_t)std::ceil(a / c.plastic_cell);
     int64_t ix0 = cell(x), iy0 = cell(y);
     for (int64_t ix = ix0 - k; ix <= ix0 + k; ix++)
       for (int64_t iy = iy0 - k; iy <= iy0 + k; iy++) {
         double dx = (double)ix * c.plastic_cell - x, dy = (double)iy * c.plastic_cell - y;
         double rho2 = dx * dx + dy * dy;
-        if (rho2 <= a * a) plastic.set_max(ix, iy, z - (r - std::sqrt(r * r - rho2)));
+        if (rho2 <= a * a) plastic.set_max(ix, iy, worn ? z : z - (r - std::sqrt(r * r - rho2)));
       }
   }
 
@@ -279,7 +307,7 @@ struct FootSoil {
       if (on[i] && f > 0) {                                // 소성 침하
         const double z = zp[i];
         const int k = sidx[i];
-        const double *zt = c.z_tab[k], *ft = c.f_tab[k], *at = c.a_tab[k];
+        const double *zt = c.z_tab[k], *ft = worn ? c.f_tab_shoe[k] : c.f_tab[k], *at = worn ? c.a_tab_shoe[k] : c.a_tab[k];
         double fb = z > zt[0] ? soil_interp(z, zt, ft, c.n_tab) : 0.0;
         if (f > fb) {
           double z_eq = soil_interp(f, ft, zt, c.n_tab);
@@ -303,7 +331,8 @@ struct FootSoil {
       const double bottom = zc - c.r;
       const double h = surface(x, y) - hole(x, y) - bottom;
       const int k = soil_at(x, y);                        // 지금 지나가는 곳의 흙
-      if (h <= 0 || c.p_coef[k] <= 0) continue;
+      const double pc = worn ? c.p_coef_shoe[k] : c.p_coef[k];
+      if (h <= 0 || pc <= 0) continue;
       mjtNum point[3] = {x, y, bottom + 0.5 * std::min(h, 2 * c.r)};
       mj_jac(m, d, jac.data(), nullptr, point, c.foot_body[i]);
       double v[3];
@@ -312,13 +341,14 @@ struct FootSoil {
         for (int j = 0; j < nv; j++) s += jac[k * nv + j] * d->qvel[j];
         v[k] = s;
       }
-      const double pr = c.p_coef[k] * std::pow(h, c.bekker_n[k]);
+      const double pr = pc * std::pow(h, c.bekker_n[k]);
       const double vh = std::sqrt(v[0] * v[0] + v[1] * v[1]);
       for (int up = 0; up < 2; up++) {
         double speed, u0 = 0.0, u1 = 0.0, u2 = 0.0, area;
-        if (up) { speed = v[2]; u2 = 1.0; area = top_area(h, c.r); }
+        if (up) { speed = v[2]; u2 = 1.0; area = worn ? shoe_top_area(h, c.shoe_radius, c.shoe_thickness) : top_area(h, c.r); }
         else {
-          speed = vh; area = front_area(h, c.r);
+          speed = vh;
+          area = worn ? shoe_front_area(h, c.r, c.shoe_radius, c.shoe_thickness) : front_area(h, c.r);
           if (speed >= 1e-6) { u0 = v[0] / speed; u1 = v[1] / speed; }
         }
         if (speed < 1e-6 || area <= 0) continue;
@@ -340,7 +370,7 @@ void print_layout() {
 #define F(field) std::printf("  \"%s\": [%zu, %zu],\n", #field, offsetof(Shm, field), sizeof(((Shm*)0)->field))
   std::printf("{\n");
   F(cfg); F(ctl); F(stats); F(state); F(cmd); F(op_head); F(op); F(noise_head); F(noise); F(truth_head); F(truth);
-  F(stamp_head); F(stamp); F(soil_update);
+  F(stamp_head); F(stamp); F(soil_update); F(shoe_update);
   F(cfg.qpos0); F(cfg.torque_limit); F(ctl.torque_scale); F(state.foot_force); F(cmd.tau_ff); F(truth[0].wake_us);
   F(ctl.fault_seq); F(truth[0].terrain_seq); F(cfg.soil); F(truth[0].stance_n);
   std::printf("  \"total\": [0, %zu]\n}\n", sizeof(Shm));
@@ -474,6 +504,7 @@ int main(int argc, char** argv) {
     }
 
     if (soil) soil->poll_update(k);                       // 무른 흙: 실행 중 흙 바꾸기 (DIS 콘솔 soil)
+    if (soil) soil->poll_shoe(k);                         // 무른 흙: 실행 중 설피 신기·벗기 (DIS 콘솔 shoe)
 
     // 1. 로봇 상태 측정
     const volatile NoiseEntry& ne = shm->noise[k % NOISE_RING];
@@ -590,6 +621,7 @@ int main(int argc, char** argv) {
       te.stance_n = soil->stance_n;
       for (int k = 0; k < MAX_SOILS; k++) { te.sink_by[k] = soil->sink_by[k]; te.n_by[k] = soil->n_by[k]; }
       te.soil_seq = soil->soil_seq;
+      te.shoe_worn = soil->worn ? 1u : 0u;
     }
     for (int b = 0; b < std::min((int)m->nbody, NBODY_MAX); b++) {
       for (int a = 0; a < 3; a++) te.body_xpos[3 * b + a] = d->xpos[3 * b + a];

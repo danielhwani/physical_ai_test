@@ -336,8 +336,8 @@ def _runner_vs_rt(scn, brains, tmp, extra_npz=()):
             assert not diff, (brain, diff)
             for k in ("min_vehicle_distance_m", "deformed_cells", "deform_mean_m", "deform_max_m", "forward_x_m",
                       "foot_sink_mean_m", "foot_sink_max_m", "foot_slip_mean_m", "plow_work_j", "plow_work_up_j",
-                      "foot_sink_by_soil"):
-                assert ma.get(k) == mb.get(k), (brain, k, ma.get(k), mb.get(k))
+                      "foot_sink_by_soil", "shoe_worn", "shoe_events"):
+                assert ma.get(k) == json.loads(json.dumps(mb.get(k))), (brain, k, ma.get(k), mb.get(k))
             for name in extra_npz:
                 la, lb = np.load(py_dir / f"{name}.npz"), np.load(tmp / brain / f"{name}.npz")
                 assert np.array_equal(la["points"], lb["points"]) and np.array_equal(la["label"], lb["label"]), brain
@@ -348,7 +348,8 @@ def _runner_vs_rt(scn, brains, tmp, extra_npz=()):
 
 def test_foot_soil_matches_runner():
     """무른 흙 (foot_soil, C++ 코어의 같은 알고리즘): 지형 패치 이벤트가 있는 rough_rut(세 두뇌 연결 방식)과
-    지형 창 + 실행 중 자국 추가, 지역마다 다른 흙(진흙 띠), 실행 중 흙 바꾸기(set_soil)가 sim.runner와 기록·MOP까지 비트 단위로 같다."""
+    지형 창 + 실행 중 자국 추가, 지역마다 다른 흙(진흙 띠), 실행 중 흙 바꾸기(set_soil), 설피 신기·벗기(set_shoe)가
+    sim.runner와 기록·MOP까지 비트 단위로 같다."""
     import shutil
     import tempfile
     tmp = Path(tempfile.mkdtemp())
@@ -372,6 +373,14 @@ def test_foot_soil_matches_runner():
         chg["events"] = chg["events"] + [{"t": 3.0, "action": "set_soil", "preset": "mud", "soil": dict(SOIL_PRESETS["mud"])}]
         md = _runner_vs_rt(chg, ("inproc", "shm"), tmp / "chg")
         assert md["foot_sink_max_m"] > 0.06, md                                     # 진흙으로 바뀐 뒤 깊이 빠진다 (보통 흙은 약 3.5 cm)
+        shoe = yaml.safe_load((ROOT / "scenarios/flat_trot.yaml").read_text())    # 설피: 신고 걷다 벗고 다시 신기, 흙 바꾸기까지
+        shoe["duration"] = 8.0
+        shoe["foot_soil"] = {"preset": "soft", "shoe": {"radius": 0.06, "thickness": 0.01, "worn": True}}
+        shoe["events"] = shoe["events"] + [{"t": 3.0, "action": "set_shoe", "worn": False},
+                                           {"t": 5.0, "action": "set_soil", "preset": "mud", "soil": dict(SOIL_PRESETS["mud"])},
+                                           {"t": 6.0, "action": "set_shoe", "worn": True}]
+        me = _runner_vs_rt(shoe, ("inproc", "shm"), tmp / "shoe")
+        assert me["shoe_worn"] is True and [k for _, k in me["shoe_events"]] == ["off", "on"], me
         assert ma["foot_sink_mean_m"] > 0.005 and mb["plow_work_j"] > 0 and mc["foot_sink_by_soil"]["mud_strip"]["stances"] > 0, (ma, mb, mc)
         print(f"    무른 흙 (C++ 코어 lockstep = sim.runner): rough_rut firm 침하 {100 * ma['foot_sink_mean_m']:.1f} cm, "
               f"지형 창 soft 쟁기질 {mb['plow_work_j']:.0f} J")
