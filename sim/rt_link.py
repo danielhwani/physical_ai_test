@@ -374,6 +374,10 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
     if unsupported:
         sim.close()
         raise SystemExit(f"실시간 코어 경로가 지원하지 않는 이벤트: {unsupported}")
+    if sim.scn.get("vehicles") and verbose:
+        cars = [c.get("name") for c in sim.scn["vehicles"].get("cars", [])]
+        print(f"경고: 별도 프로세스 차 (vehicles: {', '.join(map(str, cars))})는 sim.rt_link에서 돌지 않는다 (sim.runner 전용). "
+              "차, 차 바퀴 자국, 차 감시 없이 진행한다. 차까지 보려면 python -m sim.runner로 돌린다")
     if sim.link_jitter is not None:
         sim.close()
         raise SystemExit("control_link의 통계적 지연(late_probability, extra_steps_probs, drop_probability)은 sim.runner lockstep 전용이다. "

@@ -5,7 +5,10 @@
   - 흙 표면: 최신 스캔에서 몸통 앞 [x0, x1] m, 좌우 ±half_width m 안 땅 점의 높이 (몸통 기준, 수평으로 돌린 좌표) 중앙값.
     점이 min_points개 넘고 높이 범위 (10~90 %)가 max_spread 안일 때만 쓴다 (요철, 자국, 턱에서는 재지 않는다).
   - 발바닥: 디딘 발 접촉점의 몸통 기준 높이 평균 (다리 기구학, 추정기의 rel_z).
-  - 빠진 깊이 = 흙 표면 - 발바닥 - offset. offset: 단단한 땅에서 잰 치우침 (접촉점이 LiDAR 땅보다 10 mm 낮다).
+  - 빠진 깊이 = 흙 표면 - 발바닥 - offset - 지도에 보이는 패임. offset: 단단한 땅에서 잰 치우침 (접촉점이 LiDAR 땅보다 10 mm 낮다).
+    패임 (depression): 그 발 자리의 LiDAR 지도 높이가 발 둘레 (0.25~0.4 m) 지도 높이보다 낮은 만큼 (바퀴 자국 안에 디딘 발).
+    자국은 지도에 보이고 무른 흙은 안 보이므로, 이걸 빼면 자국을 무른 흙으로 잘못 알지 않는다 (field_soft: 차 흙 1.4 cm + 자국
+    3 cm로 잘못된 경고가 나 그 자리에 40초 서 있었다). 이웃 칸끼리 비교해 높이 추정이 조금 틀어져도 차이는 맞다 (control/node.py).
   - window 초 동안의 값 중앙값이 on을 넘으면 경고 켜짐, off 아래로 내려가면 꺼짐 (켜고 끄는 기준을 달리해 깜빡이지 않게).
   - 멈춰 서기 (hold, 기본 켬): 경고가 켜지면 서서 기다린다 (맨발로 깊은 진흙을 버둥대며 걸으면 작은 시간 차이가 커져 넘어졌다,
     README "설피"). 운용자가 대응하고 (설피 신기 등) 이동 명령을 다시 보내면 걷는다. 그 뒤 grace_s 동안은 경고가 켜져 있어도
@@ -67,11 +70,13 @@ class SoilMonitor:
             return
         self.ground = (ts, float(np.median(z)))
 
-    def update(self, t, contact_rel_z):
-        """제어 주기마다. contact_rel_z: 디딘 발의 접촉점 높이 (몸통 기준, 월드 방향) {발: 값}. 반환: 경고 중이면 True."""
+    def update(self, t, contact_rel_z, depression=None):
+        """제어 주기마다. contact_rel_z: 디딘 발의 접촉점 높이 (몸통 기준, 월드 방향) {발: 값}.
+        depression: 발마다 지도에 보이는 패임 (앞쪽 땅 지도 높이 - 그 발 자리 지도 높이, 0 이상, m). 반환: 경고 중이면 True."""
         c = self.c
+        dep = depression or {}
         if self.ground is not None and t - self.ground[0] <= c["scan_age"] and len(contact_rel_z) >= 2:
-            sink = self.ground[1] - float(np.mean(list(contact_rel_z.values()))) - c["offset"]
+            sink = self.ground[1] - float(np.mean([rz + dep.get(i, 0.0) for i, rz in contact_rel_z.items()])) - c["offset"]
             self.samples.append((t, sink))
         while self.samples and self.samples[0][0] < t - c["window"]:
             self.samples.popleft()

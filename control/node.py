@@ -42,6 +42,7 @@ class ControllerNode:
         lidar_defs: specs/go2_sensors.yaml의 lidars (장착 보정값). 트롯의 perception.sensor가 있을 때 필요."""
         self.terrain, self.sensor, self.guard = None, None, None
         self.soil_monitor = None      # 무른 흙 알아채기 (지형 인지 트롯, perception.soil_monitor: false면 끔. 알리기만 한다)
+        self._ring = None             # 무른 흙 알아채기: 발 둘레 고리 (패임 비교용)
         # 새로 디딘 발 높이를 디딘 다른 발과의 지도 높이 차로 잇는다 (무른 흙 표류 막기. 지형 인지 트롯, perception.height_fix: false면 끔)
         self.height_fix = False
         self.height_fix_flat = 0.035
@@ -144,6 +145,24 @@ class ControllerNode:
             return np.nan
         return float(np.nanmean(w))
 
+    def _map_depression(self, est):
+        """무른 흙 알아채기용: 디딘 발마다 지도에 보이는 패임 = 발 둘레 고리 (0.25~0.4 m) 지도 높이 중앙값 - 발 자리 지도 높이 (0 이상).
+        바퀴 자국 (차 바퀴 약 30 cm, 가장자리가 비스듬함) 안에 디딘 발을 무른 흙에 빠진 것으로 보지 않게 (control/soil_monitor.py). 모르면 0.
+        앞쪽 땅과 비교하면 안 된다: 무른 흙에서는 높이 추정이 조금씩 올라 지도가 앞으로 갈수록 높게 쌓이는데, 그 기울기가
+        빠진 깊이와 비슷해 진짜 침하까지 지웠다. 이웃 칸은 비슷한 때 스캔해 그 기울기가 상쇄된다."""
+        m = self.terrain.map
+        if self._ring is None:
+            a = np.arange(8) * np.pi / 4
+            self._ring = np.concatenate([np.column_stack([r * np.cos(a), r * np.sin(a)]) for r in (0.25, 0.32, 0.4)])
+        feet = self.terrain.feet_world(est)
+        out = {}
+        for i in self.estimator.rel_z:
+            hf = m.height(feet[i, :2])
+            ring = m.lookup(feet[i, :2] + self._ring)
+            ok = np.isfinite(ring)
+            out[i] = max(0.0, float(np.median(ring[ok])) - hf) if np.isfinite(hf) and ok.sum() >= 8 else 0.0
+        return out
+
     def on_scan(self, name, t, points):
         """LiDAR 점군 (센서 좌표, (N, 3)). 다음 제어 주기에 지도에 넣는다."""
         if self.terrain is not None and name == self.sensor:
@@ -224,7 +243,7 @@ class ControllerNode:
             self.pose_hist[t] = self.terrain.update(est)
             self._integrate_scans(t, self.iface.control_dt)
         if self.soil_monitor is not None:                # 무른 흙 알아채기: 지난 주기까지 들어온 스캔의 흙 표면 vs 디딘 발바닥
-            self.soil_monitor.update(t, self.estimator.rel_z)
+            self.soil_monitor.update(t, self.estimator.rel_z, self._map_depression(est) if self.terrain is not None else None)
             mon = self.soil_monitor
             if mon.holding and mon.sink is not None:     # 서 있는 동안 더 빠진 만큼 높이 추정도 내린다 (새 디딤이 없어 못 잡으니)
                 if self.sink_ref is None:
