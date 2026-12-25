@@ -152,6 +152,16 @@ def soil_monitor_status(sim):
     return dict(mon.status(), shoe=(fs.worn if fs is not None and fs.shoe else None))
 
 
+def cliff_guard_status(sim):
+    """로봇 쪽 절벽 감시 (control/cliff_guard.py) 상태 (없으면 None). 별도 프로세스 두뇌면 받은 보고로 다시 만든 sim.cliff_remote."""
+    g = getattr(sim, "cliff_remote", None)
+    if g is None:
+        g = getattr(getattr(sim, "controller", None), "cliff_guard", None)
+        if g is None or getattr(sim, "remote", None) is not None:
+            return None
+    return g.status()
+
+
 def build_status(sim, start_xy, energy, late, final_mop=None):
     """시험 상태 값. 표시 형식(문구, 색)은 렌더러 어댑터가 정한다."""
     d = sim.data
@@ -181,6 +191,7 @@ def build_status(sim, start_xy, energy, late, final_mop=None):
         "soil": (sim.foot_soil.region_name_at(float(d.qpos[0]), float(d.qpos[1]))
                  if getattr(sim, "foot_soil", None) is not None else None),   # 몸통 아래 흙 (무른 흙을 켰을 때)
         "soil_monitor": soil_monitor_status(sim),                            # 로봇이 알아챈 무른 흙 (추정 침하, 경고, 설피)
+        "cliff_guard": cliff_guard_status(sim),                              # 로봇이 본 절벽 (거리, 종류, 경고, 멈춤)
         "final_mop": final_mop,
     }
 

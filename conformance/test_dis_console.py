@@ -21,6 +21,8 @@
 8. 제어권·인증·원본 기록: 두 번째 콘솔은 CONTROL_BUSY 또는 관찰, 관찰 콘솔의 명령은 NOT_IN_CONTROL, 제어권 넘기기.
    키가 있으면 서명 없음·다른 키·바꾼 패킷·오래된 패킷은 응답 없이 버리고, 같은 패킷 재전송은 다시 실행하지 않고 응답만.
    원본 PDU가 DIS_test 형식 jsonl과 pcap으로 남는다
+9. 절벽 감시 끄기·켜기 (cliff off / cliff on): 감시 없는 실행은 거부, 절벽 앞에서 멈춘 로봇은 앞으로 가라 해도 서 있고
+   cliff off 뒤에는 떨어진다. 이 세션도 기록으로 다시 돌리면 비트 단위로 같다
 시뮬레이터 서버는 이 PC 안(127.0.0.1)의 빈 포트를 쓴다.
 """
 import contextlib
@@ -412,6 +414,57 @@ def test_soil_changes_robot_foot_soil():
         assert np.array_equal(sim2.data.qpos, qpos)
     finally:
         sim2.close()
+
+def test_cliff_guard_off_and_on():
+    st, body = None, None
+    sim = _sim()                                    # 절벽 감시 없는 실행: 거부
+    con = _console(sim)
+    try:
+        _drive(sim, con, con.request(P.CONNECT))
+        st, body = _drive(sim, con, con.request(*parse_command("cliff off")))
+    finally:
+        con.close(); sim.dis.close(); sim.close()
+    assert st == "DENIED" and body.get("reason_code") == "NO_CLIFF_GUARD", (st, body)
+    from sim.runner import enable_cliff_guard
+    scn = enable_cliff_guard(yaml.safe_load((ROOT / "scenarios/flat_trot.yaml").read_text()))
+    scn["terrain"]["size"], scn["events"], scn["duration"] = [4.0, 4.0], [], 30.0     # 땅 끝 x 4 m
+    sim = Simulation(scn)
+    sim.dis = DisScenarioServer(sim, port=0)
+    con = _console(sim)
+    g = sim.controller.cliff_guard
+    try:
+        _drive(sim, con, con.request(P.CONNECT))
+        _drive(sim, con, con.request(*parse_command("cmd 0.35")))
+        while not g.block and sim.data.time < 15.0:
+            _step(sim, 25)
+        assert g.block, g.events
+        _drive(sim, con, con.request(*parse_command("cmd 0.35")))      # 앞으로 가라 해도
+        x0 = float(sim.data.qpos[0])
+        _step(sim, 100)                                                   # 2초
+        assert float(sim.data.qpos[0]) - x0 < 0.1, (x0, sim.data.qpos[0])  # 서 있다
+        st, body = _drive(sim, con, con.request(*parse_command("cliff off")))
+        assert st == "COMPLETED" and not g.enabled, (st, body)
+        fell = None
+        with contextlib.redirect_stdout(io.StringIO()):
+            while fell is None and sim.data.time < 25.0:
+                _, _, r, pi = sim.step_control()
+                if sim.fallen(r, pi):
+                    fell = round(sim.data.time, 2)
+        assert fell is not None and float(sim.data.qpos[0]) > 3.8, (fell, sim.data.qpos[0])
+        assert [e[1] for e in g.events] == ["warn", "stop", "guard_off"], g.events
+        replay, qpos, t_end = sim.replay_scenario(), sim.data.qpos.copy(), sim.data.time
+    finally:
+        con.close(); sim.dis.close(); sim.close()
+    assert any(e["action"] == "set_cliff_guard" and e["enabled"] is False for e in replay["events"]), replay["events"]
+    sim2 = Simulation(yaml.safe_load(yaml.safe_dump(replay, allow_unicode=True)))
+    try:
+        while sim2.data.time < t_end - 1e-9:
+            _step(sim2)
+        assert np.array_equal(sim2.data.qpos, qpos)
+    finally:
+        sim2.close()
+    print(f"    {g.events}, cliff off 뒤 {fell} s에 떨어짐, 기록으로 다시 돌려 같음")
+
 
 def test_stand_up_after_link_loss():
     """감쇠 모드로 1초(주저앉음), 3초(배를 대고 엎드림) 끊긴 뒤 일어서서 다시 걷는다. 넘어짐 판정 없음.

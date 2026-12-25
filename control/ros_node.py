@@ -88,6 +88,9 @@ def main():
     # 무른 흙 알아채기 (control/soil_monitor.py) 보고: 10 Hz + 경고·멈춤이 바뀔 때 바로 (JSON 문자열, typed/json 모드와 상관없이)
     pub_soil = node.create_publisher(String, "/control/soil", 10) if ctrl.soil_monitor is not None else None
     last_soil = [None]
+    # 절벽 감시 (control/cliff_guard.py) 보고: 같은 방식 (10 Hz + 경고·멈춤이 바뀔 때)
+    pub_cliff = node.create_publisher(String, "/control/cliff", 10) if ctrl.cliff_guard is not None else None
+    last_cliff = [None]
 
     viz = bool(publish) and ctrl.terrain is not None
     if viz:
@@ -103,8 +106,11 @@ def main():
     def on_state(msg):
         ls = codec.state(msg)
         while pending_cmds and pending_cmds[0][0] <= ls["t"] + 1e-6:
-            _, vx, wz = pending_cmds.pop(0)
-            ctrl.set_command(vx, wz)
+            tc, vx, wz = pending_cmds.pop(0)
+            if vx is None:                     # 운용자 설정 (/control/setting)
+                ctrl.apply_setting(*wz, t=tc)
+            else:
+                ctrl.set_command(vx, wz)
         cmd = ctrl.step(ls)
         pub_cmd.publish(codec.cmd_msg(cmd))
         steps[0] += 1
@@ -121,6 +127,12 @@ def main():
             if steps[0] % 5 == 0 or flags != last_soil[0]:
                 pub_soil.publish(String(data=json.dumps(r)))
                 last_soil[0] = flags
+        if pub_cliff is not None:
+            r = ctrl.cliff_guard.report(cmd["t"])
+            flags = (r["warn"], r["stop"])
+            if steps[0] % 5 == 0 or flags != last_cliff[0]:
+                pub_cliff.publish(String(data=json.dumps(r)))
+                last_cliff[0] = flags
         e = ctrl.est
         pub_est.publish(codec.est_msg({"t": cmd["t"], "v_body": e.v_body.tolist(), "yaw": e.yaw, "roll": e.roll,
                                        "pitch": e.pitch, "contacts": e.contacts.tolist(), "pos": e.pos.tolist(),
@@ -137,6 +149,12 @@ def main():
         pending_cmds.append((t, msg.twist.linear.x, msg.twist.angular.z))
         pending_cmds.sort(key=lambda c: c[0])
     node.create_subscription(TwistStamped, "/cmd_vel_stamped", on_cmd_vel_stamped, 10)
+
+    def on_setting(msg):                       # 운용자 설정 {"t", "name", "value"} (JSON): 그 시각 이후 첫 로봇 상태부터 (이동 명령과 같다)
+        r = json.loads(msg.data)
+        pending_cmds.append((float(r["t"]), None, (r["name"], r["value"])))
+        pending_cmds.sort(key=lambda c: c[0])
+    node.create_subscription(String, "/control/setting", on_setting, 10)
     if ctrl.sensor:
         def on_points(msg):
             pts = np.frombuffer(bytes(msg.data), dtype=np.uint8).reshape(-1, msg.point_step)

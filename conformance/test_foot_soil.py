@@ -15,6 +15,7 @@
    받침판 마찰이 그 흙의 tanφ로 바뀐다
 9. 설피 (foot_soil.shoe): 무른 흙과 진흙에서 신으면 덜 빠지고 쟁기질이 줄어 멀리 간다. 실행 중 벗고 신기 (이벤트 set_shoe,
    DIS 콘솔 shoe on/off)가 MOP에 남고, 벗으면 다시 깊이 빠진다. 설피 설정 없이 set_shoe를 주면 거절. 설피 구멍은 평평한 원.
+10. 땅 밖: 지형 밖에는 흙이 없어 받침판이 사라지고 떨어진다 (전에는 땅 끝 높이를 이어 써서 허공을 걸어갔다)
 C++ 실시간 코어와 같은 결과인지는 conformance/test_rt_core.py test_foot_soil_matches_runner (lockstep 비트 동일)
 """
 import contextlib
@@ -271,6 +272,23 @@ def test_shoe_hole_is_flat_disk():
     assert len(cells) > 30 and all(v >= zp - 1e-9 for *_, v in cells), (zp, len(cells))   # 원 안은 모두 그 깊이 (구는 가장자리가 얕다)
     sim.close()
     print(f"    설피 구멍: 반지름 {SHOE['radius'] * 100:.0f} cm 안 칸 {len(cells)}개가 깊이 {zp * 100:.2f} cm 이상")
+
+
+def test_walking_off_the_terrain_falls():
+    scn = copy.deepcopy(BASE)
+    scn["terrain"]["size"] = [3.0, 3.0]                       # 땅 끝 x 3 m
+    scn["foot_soil"] = {"preset": "firm"}
+    scn["events"] = [{"t": 1.0, "action": "set_command", "vx": 0.4, "yaw_rate": 0.0}]
+    sim = Simulation(scn)
+    fell = None
+    with contextlib.redirect_stdout(io.StringIO()):
+        while sim.data.time < 16.0 and fell is None:
+            _, _, r, pi = sim.step_control()
+            if sim.fallen(r, pi):
+                fell = (round(sim.data.time, 2), round(float(sim.data.qpos[0]), 2))
+    sim.close()
+    assert fell is not None and 2.8 < fell[1] < 3.6, fell        # 땅 끝에서 떨어진다 (허공을 걷지 않는다)
+    print(f"    땅 끝 x 3 m: {fell[0]} s에 x {fell[1]} m에서 떨어짐")
 
 
 if __name__ == "__main__":

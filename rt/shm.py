@@ -11,7 +11,7 @@ import os
 import time
 from pathlib import Path
 
-MAGIC, VERSION = 0x47324F52, 16
+MAGIC, VERSION = 0x47324F52, 17
 NJ, NQ, NV, NOISE_DIM, NOISE_RING, TRUTH_RING, OP_RING = 12, 19, 18, 36, 4096, 1024, 32
 NBODY_MAX, SCAN_MAX_PTS = 16, 32768
 SOIL_TAB, STAMP_RING, MAX_SOILS, MAX_REGIONS = 600, 256, 4, 8
@@ -62,11 +62,14 @@ class LowCmd(C.Structure):
 
 class Estimate(C.Structure):
     _fields_ = [("seq", C.c_uint64), ("t", D), ("v_body", arr(D, 3)), ("yaw", D), ("contacts", arr(D, 4)), ("pos", arr(D, 3)), ("cmd", arr(D, 2)),
-                ("soil_sink", D), ("soil_flags", C.c_uint32), ("pad", C.c_uint32)]
+                ("soil_sink", D), ("soil_flags", C.c_uint32), ("cliff", C.c_uint32)]
 
 
 class OpEntry(C.Structure):
-    _fields_ = [("t", D), ("vx", D), ("yaw_rate", D)]
+    _fields_ = [("t", D), ("vx", D), ("yaw_rate", D), ("kind", C.c_uint32), ("value", C.c_uint32)]
+
+
+OP_SETTINGS = {1: "cliff_guard"}       # OpEntry.kind -> 운용자 설정 이름 (0은 이동 명령)
 
 
 class NoiseEntry(C.Structure):
@@ -280,8 +283,9 @@ class ShmView:
         c.q_des[:], c.dq_des[:], c.kp[:], c.kd[:], c.tau_ff[:] = cmd["q_des"], cmd["dq_des"], cmd["kp"], cmd["kd"], cmd["tau_ff"]
         c.seq = s + 2
 
-    def write_est(self, t, est, cmd, soil=None):
-        """soil: 무른 흙 알아채기 보고 (control/soil_monitor.py SoilMonitor.report, 없으면 None)."""
+    def write_est(self, t, est, cmd, soil=None, cliff=None):
+        """soil: 무른 흙 알아채기 보고 (control/soil_monitor.py SoilMonitor.report, 없으면 None).
+        cliff: 절벽 감시 보고 (control/cliff_guard.py CliffGuard.report, 없으면 None)."""
         e = self.shm.est
         s = e.seq
         e.seq = s + 1
@@ -292,6 +296,13 @@ class ShmView:
         else:
             e.soil_sink = float("nan") if soil["sink"] is None else soil["sink"]
             e.soil_flags = 1 | (2 if soil["alert"] else 0) | (4 if soil["holding"] else 0)
+        if cliff is None:
+            e.cliff = 0
+        else:
+            d = cliff["dist"]
+            e.cliff = (1 | (2 if cliff["warn"] else 0) | (4 if cliff["stop"] else 0) | (8 if cliff["kind"] == "drop" else 0)
+                       | (32 if not cliff.get("enabled", True) else 0)
+                       | ((16 | (min(int(round(d * 1000)), 0xFFFFFF) << 8)) if d is not None else 0))
         e.seq = s + 2
 
     def read_est(self):
@@ -309,6 +320,11 @@ class ShmView:
             if f & 1:                          # 무른 흙 알아채기 보고 (SoilMonitor.report와 같은 모양)
                 out["soil"] = {"t": e.t, "sink": None if e.soil_sink != e.soil_sink else float(e.soil_sink),
                                "alert": bool(f & 2), "holding": bool(f & 4)}
+            g = int(e.cliff)
+            if g & 1:                          # 절벽 감시 보고 (CliffGuard.report와 같은 모양)
+                out["cliff"] = {"t": e.t, "dist": (g >> 8) / 1000.0 if g & 16 else None,
+                                "kind": ("drop" if g & 8 else "edge") if g & 16 else None,
+                                "warn": bool(g & 2), "stop": bool(g & 4), "enabled": not (g & 32)}
             if e.seq == a:
                 return out
         return None
@@ -327,15 +343,23 @@ class ShmView:
     def push_op(self, t, vx, yaw_rate):
         h = self.shm.op_head
         e = self.shm.op[h % OP_RING]
-        e.t, e.vx, e.yaw_rate = t, vx, yaw_rate
+        e.t, e.vx, e.yaw_rate, e.kind, e.value = t, vx, yaw_rate, 0, 0
+        self.shm.op_head = h + 1
+
+    def push_setting(self, t, name, value):
+        """운용자 설정 (절벽 감시 켜기·끄기): 이동 명령과 같은 고리로, 같은 시각 규칙."""
+        kind = {v: k for k, v in OP_SETTINGS.items()}[name]
+        h = self.shm.op_head
+        e = self.shm.op[h % OP_RING]
+        e.t, e.vx, e.yaw_rate, e.kind, e.value = t, 0.0, 0.0, kind, int(bool(value))
         self.shm.op_head = h + 1
 
     def new_ops(self):
-        """아직 읽지 않은 운용자 명령 [(t, vx, yaw_rate)]."""
+        """아직 읽지 않은 운용자 명령 [(t, vx, yaw_rate)]. 설정이면 (t, None, (이름, 값))."""
         out = []
         while self.op_seen < self.shm.op_head:
             e = self.shm.op[self.op_seen % OP_RING]
-            out.append((e.t, e.vx, e.yaw_rate))
+            out.append((e.t, e.vx, e.yaw_rate) if e.kind == 0 else (e.t, None, (OP_SETTINGS[int(e.kind)], bool(e.value))))
             self.op_seen += 1
         return out
 

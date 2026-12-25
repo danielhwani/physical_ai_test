@@ -243,10 +243,17 @@ class InprocBrain:
         self.pending.append((t, vx, wz))
         self.pending.sort(key=lambda c: c[0])  # 같은 시각이면 보낸 순서 (안정 정렬)
 
+    def setting(self, t, name, value):         # 운용자 설정: 이동 명령과 같은 시각 규칙
+        self.pending.append((t, None, (name, value)))
+        self.pending.sort(key=lambda c: c[0])
+
     def on_state(self, ls):
         while self.pending and self.pending[0][0] <= ls["t"] + 1e-6:
-            _, vx, wz = self.pending.pop(0)
-            self.node.set_command(vx, wz)
+            tc, vx, wz = self.pending.pop(0)
+            if vx is None:
+                self.node.apply_setting(*wz, t=tc)
+            else:
+                self.node.set_command(vx, wz)
         self.link.write_cmd(self.node.step(ls))
 
     def on_scan(self, name, scan):
@@ -286,6 +293,9 @@ class ShmBrain(InprocBrain):
 
     def command(self, t, vx, wz):              # 적용 시각을 붙여 미리 보낸다
         self.link.view.push_op(t, vx, wz)
+
+    def setting(self, t, name, value):
+        self.link.view.push_setting(t, name, value)
 
     def on_scan(self, name, scan):
         if name == self.sensor:
@@ -329,6 +339,9 @@ class RosBrain(InprocBrain):
     def command(self, t, vx, wz):
         self.bridge.publish_cmd_vel(vx, wz, t)
 
+    def setting(self, t, name, value):
+        self.bridge.publish_setting(name, value, t)
+
     def on_scan(self, name, scan):
         self.bridge.publish_scan(name, scan)            # 노드가 /sensors/<이름>/points를 구독한다
 
@@ -353,7 +366,8 @@ class RosBrain(InprocBrain):
 
 
 def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inproc", policy=None, remote=False,
-        viz=(), out_dir=None, variant="cpu", overrides=(), dis=None, chrono_max_lag=CHRONO_MAX_LAG, map_server=False, map_base=None):
+        viz=(), out_dir=None, variant="cpu", overrides=(), dis=None, chrono_max_lag=CHRONO_MAX_LAG, map_server=False, map_base=None,
+        after_fall=0.0):
     """시나리오를 C++ 코어로 실행하고 (MOP, 끝 qpos)를 돌려준다.
     viz: ("rviz", "mjviz", "godot", "godot_lidar") 중 고른 것. out_dir: 기록 폴더 (timeseries.parquet, summary.json, 로그. 없으면 남기지 않음).
     variant: 모델 설정 (cpu / mjx, sim.runner --variant와 같다).
@@ -368,7 +382,7 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
         scn_dict = scenario if isinstance(scenario, dict) else load_yaml(scenario)
         map_proc = launch_map_server(out_dir or ROOT / "build/rt", base=prepare_base(scn_dict, map_base))
     sim = Simulation(scenario, policy=policy, variant=variant, map_client="sim" if map_proc is not None else None)
-    supported = ("set_command", "add_patch", "inject_fault", "clear_fault", "create_entity", "remove_entity", "set_soil", "set_shoe",
+    supported = ("set_command", "add_patch", "inject_fault", "clear_fault", "create_entity", "remove_entity", "set_soil", "set_shoe", "set_cliff_guard",
                  "map_write")
     unsupported = [e["action"] for e in sim.events if e["action"] not in supported]
     if unsupported:
@@ -388,6 +402,7 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
     br, bridge, displays = None, None, []
     events, faults = sim.events, {}           # DIS 서버가 같은 목록에 이벤트를 넣는다
     inflight = []                              # 두뇌에 미리 보낸 이동 명령 (적용 시각이 되면 적용된 것으로 기록)
+    cliff_printed = [0]                        # 터미널에 알린 절벽 감시 이벤트 수
     stop_after = [None]                        # 종료: 이 스텝까지 돌고 멈춘다 (sim.runner와 같이 그 주기를 마친 뒤)
     shown_cmds = []                                                # 정보판용 (적용 시각, vx, wz)
     sim.remote = True          # 정보판의 명령 표시를 운용자 명령(sim.command)으로 (두뇌가 다른 프로세스일 수 있다)
@@ -427,6 +442,16 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
                     break                          # 한 스텝에 하나씩 (관리 프로세스가 한 번에 오래 멈추지 않게)
         for e in [e for e in list(events) if e["t"] <= t_next + 1e-9 + (lead if e["action"] == "set_command" else 0.0)]:
             events.remove(e)
+            if e["action"] == "set_cliff_guard":                  # 운용자 설정 -> 두뇌 (이동 명령과 같은 시각 규칙)
+                if not lockstep and e["t"] < t_next - 1e-9:
+                    e["t"] = t_next
+                br.setting(e["t"], "cliff_guard", bool(e["enabled"]))
+                mark_applied(e, t_next)
+                if verbose:
+                    print(f"[t={t_next:6.2f}] event: set_cliff_guard {'on' if e['enabled'] else 'off'}"
+                          + (f"  (DIS {e['request']})" if e.get("source") == "dis" else ""))
+                sim.last_event = (t_next, f"set_cliff_guard {'on' if e['enabled'] else 'off'}")
+                continue
             if e["action"] == "set_command":
                 if not lockstep and e["t"] < t_next - 1e-9:
                     # 실시간: 시각 없이 보낸 콘솔 명령은 이미 지난 시각이 붙어 온다. 두뇌는 아직 처리하지 않은 첫 상태부터 적용하므로
@@ -593,10 +618,15 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
             if getattr(sim, "soil_remote", None) is not None:
                 for r in br.bridge.take_soil():
                     sim.soil_remote.update(r)
+            if getattr(sim, "cliff_remote", None) is not None:
+                for r in br.bridge.take_cliff():
+                    sim.cliff_remote.update(r)
         elif br.name == "shm":
             est = link.view.read_est()
             if est and "soil" in est and getattr(sim, "soil_remote", None) is not None:
                 sim.soil_remote.update(est["soil"])
+            if est and "cliff" in est and getattr(sim, "cliff_remote", None) is not None:
+                sim.cliff_remote.update(est["cliff"])
         ref = true_by_t.get(round(est["t"], 6)) if est else None
         if ref is not None:
             est_err_v.append(est["v_body"][0] - ref[0][0])
@@ -718,14 +748,23 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
             if fell_at is None and (qpos[2] - sim.terrain.height_at(*qpos[:2]) < FALL_HEIGHT or max(abs(roll), abs(pitch)) > FALL_TILT):
                 fell_at = e.t
                 if verbose:
-                    print(f"[t={e.t:6.2f}] FALL detected")
-                link.stop()
+                    print(f"[t={e.t:6.2f}] FALL detected" + (f" (--after-fall: {after_fall:g}초 더 돌린다)" if after_fall > 0 else ""))
+                if after_fall > 0:                                   # 넘어진 뒤 더 돌린다 (화면용). MOP의 넘어진 시각은 그대로
+                    stop_after[0] = int(e.step) + int(round(after_fall / link.control_dt))
+                else:
+                    link.stop()
             if rec is not None:                                      # 기록은 다음 스텝의 이벤트·지형 전에 (sim.runner와 같은 순서)
                 mirror(e)
                 record(e)
             if sim.cosim is not None and sim.cosim.feet_enabled:     # 발자국: 스텝 동안 평균한 발 수직력 참값 (sim.runner와 같은 값)
                 sim.cosim.observe_feet(np.array(e.foot_pos).reshape(4, 3), np.array(e.foot_force))
             sense(e)                                                 # 센서: 물리 뒤, 다음 스텝 이벤트·지형 전 (sim.runner와 같은 순서)
+            cg = getattr(sim, "cliff_remote", None) or (br.node.cliff_guard if br.name == "inproc" else None)
+            if verbose and cg is not None and len(cg.events) > cliff_printed[0]:   # 절벽 감시: 경고·멈춤·해제를 터미널에 바로
+                from control.cliff_guard import event_text
+                for ev in cg.events[cliff_printed[0]:]:
+                    print(event_text(ev))
+                cliff_printed[0] = len(cg.events)
             if stop_after[0] is not None and e.step >= stop_after[0]:  # 콘솔 종료: 그 주기까지 돌았다
                 link.stop()
                 continue
@@ -787,6 +826,9 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
         if brain != "inproc" and getattr(sim.controller, "soil_monitor", None) is not None:
             from control.soil_monitor import SoilMirror        # 별도 프로세스 두뇌의 무른 흙 알아채기 보고 -> 상태 보고·MOP
             sim.soil_remote = SoilMirror()
+        if brain != "inproc" and getattr(sim.controller, "cliff_guard", None) is not None:
+            from control.cliff_guard import CliffMirror        # 별도 프로세스 두뇌의 절벽 감시 보고 -> 상태 보고·MOP
+            sim.cliff_remote = CliffMirror()
         if sim.sensor_renderer is not None:
             from .rt_sensor import SensorWorker
             sensors[0] = SensorWorker(sim, workers=1 if lockstep else SENSOR_WORKERS)
@@ -844,7 +886,7 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
                         time.sleep(0.00002)
                 drain_truth()
                 link.fill_noise(R.NOISE_RING // 2)
-                if fell_at is not None:
+                if fell_at is not None and (after_fall <= 0 or k >= stop_after[0]):   # --after-fall: 정한 스텝까지 돌고 끝
                     break
         else:
             while not link.shm.stats.done:
@@ -916,6 +958,9 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
         soil = getattr(sim, "soil_remote", None) or (br.node.soil_monitor if br.name == "inproc" else None)
         if soil is not None:                                        # 무른 흙 알아채기 (로봇 쪽): 추정 침하, 경고, 멈춤
             mop.update(soil.mop())
+        cliff = getattr(sim, "cliff_remote", None) or (br.node.cliff_guard if br.name == "inproc" else None)
+        if cliff is not None:                                       # 절벽 감시 (로봇 쪽): 경고·멈춤 이벤트, 가장 가까운 거리
+            mop.update(cliff.mop())
         if dis_srv is not None:
             mop["stopped_by_console"] = sim.stop_requested
         audit = None
@@ -1006,6 +1051,9 @@ def main():
     ap.add_argument("--cpu", type=int, default=5, help="코어를 고정할 CPU (-1: 고정 안 함)")
     ap.add_argument("--priority", type=int, default=80, help="SCHED_FIFO 우선순위 (0: 일반)")
     ap.add_argument("--set", action="append", metavar="KEY=VALUE")
+    ap.add_argument("--cliff-guard", action="store_true", help="절벽 감시 켜기 (control/cliff_guard.py, sim.runner와 같다)")
+    ap.add_argument("--after-fall", type=float, default=0.0, metavar="S",
+                    help="넘어진 뒤 S초 더 돌리고 끝낸다 (화면용. MOP fell_at_s는 처음 넘어진 시각, 기본 0)")
     ap.add_argument("--layout", action="store_true", help="공유 메모리 규약 위치·크기 (ctypes)")
     a = ap.parse_args()
     if a.build:
@@ -1016,6 +1064,9 @@ def main():
         print(json.dumps(layout(), indent=2))
     if a.scenario:
         scn = apply_overrides(load_yaml(a.scenario), a.set)
+        if a.cliff_guard:
+            from .runner import enable_cliff_guard
+            enable_cliff_guard(scn)
         if a.godot_lidar:
             a.godot = True
             if not scn.get("sensors"):
@@ -1034,7 +1085,7 @@ def main():
                    "key": load_key(a.dis_key) if a.dis_key else None}
         mop, _ = run(scn, a.lockstep, a.cpu, a.priority, brain=a.brain, policy=a.policy, remote=a.remote_brain,
                      viz=viz, out_dir=out, variant=a.variant, overrides=a.set or (), dis=dis, chrono_max_lag=a.chrono_max_lag,
-                     map_server=a.map_server, map_base=a.map_base)
+                     map_server=a.map_server, map_base=a.map_base, after_fall=a.after_fall)
         print("\n== MOP (C++ 실시간 코어) ==")
         for k, v in mop.items():
             print(f"  {k:20s} {v}")

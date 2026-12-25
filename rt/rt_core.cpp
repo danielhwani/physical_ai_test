@@ -222,6 +222,8 @@ struct FootSoil {
     const int nr = m->hfield_nrow[hid], nc = m->hfield_ncol[hid];
     double col = (x - cx + hx) / (2.0 * hx) * (double)(nc - 1);
     double row = (y - cy + hy) / (2.0 * hy) * (double)(nr - 1);
+    if (col < 0.0 || col > (double)(nc - 1) || row < 0.0 || row > (double)(nr - 1))
+      return cz - 10.0;                                   // 지형 밖: 흙 없음 (sim/foot_soil.py OFF_TERRAIN_DROP)
     int c0 = std::min(std::max((int)std::floor(col), 0), nc - 2);
     int r0 = std::min(std::max((int)std::floor(row), 0), nr - 2);
     double fx = std::min(std::max(col - c0, 0.0), 1.0);

@@ -20,6 +20,7 @@ from .observation import height_scan_grid
 from .onnx_policy import OnnxPolicyController
 from .terrain_map import TerrainPerception
 from .trot import TrotController
+from .cliff_guard import CliffGuard
 from .soil_monitor import SoilMonitor
 from .vehicle_guard import VehicleGuard
 
@@ -42,6 +43,7 @@ class ControllerNode:
         lidar_defs: specs/go2_sensors.yaml의 lidars (장착 보정값). 트롯의 perception.sensor가 있을 때 필요."""
         self.terrain, self.sensor, self.guard = None, None, None
         self.soil_monitor = None      # 무른 흙 알아채기 (지형 인지 트롯, perception.soil_monitor: false면 끔. 알리기만 한다)
+        self.cliff_guard = None       # 절벽 감시 (선택, perception.cliff_guard: {}): 앞에 땅이 끊기면 경고하고 앞으로 가지 않는다
         self._ring = None             # 무른 흙 알아채기: 발 둘레 고리 (패임 비교용)
         # 새로 디딘 발 높이를 디딘 다른 발과의 지도 높이 차로 잇는다 (무른 흙 표류 막기. 지형 인지 트롯, perception.height_fix: false면 끔)
         self.height_fix = False
@@ -69,6 +71,8 @@ class ControllerNode:
                     self.terrain.seed_footprint, self.terrain.seeded = True, False
                 if pcfg.get("soil_monitor", True) is not False:
                     self.soil_monitor = SoilMonitor(pcfg.get("soil_monitor"), self.terrain.R_mount, self.terrain.p_mount)
+                if pcfg.get("cliff_guard") is True or isinstance(pcfg.get("cliff_guard"), dict):
+                    self.cliff_guard = CliffGuard(pcfg["cliff_guard"], self.terrain.R_mount, self.terrain.p_mount)
                 if pcfg.get("vehicle_guard"):    # 차 감시: 앞쪽 길 양옆에 키 큰 물체가 보이면 서서 기다린다 (control/vehicle_guard.py)
                     tp = self.terrain
                     self.guard = VehicleGuard(pcfg["vehicle_guard"], tp.R_mount, tp.p_mount, tp.body_box)
@@ -112,6 +116,8 @@ class ControllerNode:
             self.guard.reset()
         if self.soil_monitor is not None:
             self.soil_monitor.reset()
+        if self.cliff_guard is not None:
+            self.cliff_guard.reset()
         self.op_cmd = (0.0, 0.0)      # 운용자 명령 (차 감시가 막으면 걸음 시계에는 속도 0을 넣는다)
         self.op_seq = 0
         self.sink_ref = None          # 멈춰 선 동안 높이 추정에 반영한 침하 (m)
@@ -179,6 +185,8 @@ class ControllerNode:
                     self.guard.add_scan(ts, pts, *self.pose_hist[key])
                 if self.soil_monitor is not None:
                     self.soil_monitor.add_scan(ts, pts, self.pose_hist[key][0])
+                if self.cliff_guard is not None:
+                    self.cliff_guard.add_scan(ts, pts, self.pose_hist[key][0])
         for k in [k for k in self.pose_hist if k < t - 1.0]:          # 1초 넘은 자세 기록은 버린다
             del self.pose_hist[k]
 
@@ -212,6 +220,14 @@ class ControllerNode:
         stand = self.iface.targets_from_action(np.zeros(12))
         return self.iface.action_from_targets(r["q0"] + u * (stand - r["q0"]))
 
+    def apply_setting(self, name, value, t=None):
+        """운용자 설정 (이동 명령과 같은 길로 시각을 붙여 온다). 지금은 cliff_guard (켜기·끄기)만."""
+        if name == "cliff_guard":
+            if self.cliff_guard is not None:
+                self.cliff_guard.set_enabled(value, t if t is not None else (self.last_t or 0.0))
+        else:
+            raise ValueError(f"모르는 설정: {name}")
+
     def set_command(self, vx, yaw_rate):
         self.op_cmd = (vx, yaw_rate)
         self.op_seq += 1                          # 운용자 명령 횟수 (무른 흙에서 멈춘 뒤 다시 걷는 신호)
@@ -227,11 +243,14 @@ class ControllerNode:
             # 지형 인지 보행의 지도·디딜 곳이 그만큼 어긋나 잘 걷지 못했다). 제자리에 있었다고 보고 속도 0에서 다시 시작
             self.estimator.restart_after_gap()
         self.last_t = t
-        if self.guard is not None or self.soil_monitor is not None:
+        if self.guard is not None or self.soil_monitor is not None or self.cliff_guard is not None:
             hold = self.guard is not None and self.guard.update(t, dt)    # 차가 보이면 서서 기다린다 (지난 주기까지 들어온 스캔)
             if self.soil_monitor is not None:      # 무른 흙 경고: 운용자가 새 명령을 줄 때까지 서서 기다린다
                 hold = self.soil_monitor.hold(t, dt, self.op_seq) or hold
-            self.clock.set_command(0.0 if hold else self.op_cmd[0], self.op_cmd[1])
+            vx = 0.0 if hold else self.op_cmd[0]
+            if self.cliff_guard is not None:       # 절벽: 앞으로는 가지 않는다 (뒤로 가기·돌기는 그대로)
+                vx = self.cliff_guard.limit(vx, dt)
+            self.clock.set_command(vx, self.op_cmd[1])
         if self.recovery is None:
             self.clock.update(dt)
         est = self.est = self.estimator.update(ls)

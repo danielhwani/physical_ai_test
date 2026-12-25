@@ -102,7 +102,19 @@ def status_lines(s):
     lines += [f"FAULT {n}" + ("" if left is None else f" ({left:.1f}s)") for n, left in faults.items()]
     if s.get("frozen"):
         lines.append("== FROZEN ==")
-    return lines, bool(faults) or bool(s.get("frozen"))
+    cg = s.get("cliff_guard")
+    cliff = bool(cg and cg.get("warn"))
+    if cg and cg.get("enabled") is False:             # 운용자가 절벽 감시를 껐다: 늘 보이게
+        d = cg.get("dist")
+        lines[:0] = ["!! CLIFF GUARD OFF (operator) - will NOT stop at edges !!"
+                     + ("" if d is None else f"  cliff {d:.2f} m ({'DROP' if cg.get('kind') == 'drop' else 'EDGE'})")]
+        cliff = True
+    elif cliff:                                         # 로봇이 본 절벽: 맨 위에, 경고 색으로 (화면 글자는 ASCII만)
+        kind = "DROP" if cg.get("kind") == "drop" else "EDGE"
+        lines[:0] = [f"!! WARNING: CLIFF AHEAD ({kind}) {cg['dist']:.2f} m !!",
+                     "   STOPPED - forward blocked. Back up (cmd -0.2) or turn (cmd 0 0.5)" if cg.get("stop") else
+                     "   slow down / turn away"]
+    return lines, bool(faults) or bool(s.get("frozen")) or cliff
 
 
 def quat_matrix(x, y, z, w):

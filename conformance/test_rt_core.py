@@ -334,7 +334,7 @@ def _runner_vs_rt(scn, brains, tmp, extra_npz=()):
             b = pq.read_table(tmp / brain / "timeseries.parquet").to_pandas()
             diff = [c for c in a.columns if len(a) != len(b) or not np.array_equal(a[c].to_numpy(), b[c].to_numpy(), equal_nan=True)]
             assert not diff, (brain, diff)
-            for k in ("min_vehicle_distance_m", "deformed_cells", "deform_mean_m", "deform_max_m", "forward_x_m",
+            for k in ("fell", "min_vehicle_distance_m", "deformed_cells", "deform_mean_m", "deform_max_m", "forward_x_m",
                       "foot_sink_mean_m", "foot_sink_max_m", "foot_slip_mean_m", "plow_work_j", "plow_work_up_j",
                       "foot_sink_by_soil", "shoe_worn", "shoe_events"):
                 assert ma.get(k) == json.loads(json.dumps(mb.get(k))), (brain, k, ma.get(k), mb.get(k))
@@ -380,6 +380,10 @@ def test_foot_soil_matches_runner():
                                            {"t": 5.0, "action": "set_soil", "preset": "mud", "soil": dict(SOIL_PRESETS["mud"])},
                                            {"t": 6.0, "action": "set_shoe", "worn": True}]
         me = _runner_vs_rt(shoe, ("inproc", "shm"), tmp / "shoe")
+        edge = yaml.safe_load((ROOT / "scenarios/flat_trot.yaml").read_text())     # 땅 밖: 흙이 없어 떨어진다
+        edge["duration"], edge["terrain"]["size"], edge["foot_soil"] = 9.0, [2.0, 2.0], {"preset": "firm"}
+        mf = _runner_vs_rt(edge, ("inproc",), tmp / "edge")
+        assert mf["fell"], mf
         assert me["shoe_worn"] is True and [k for _, k in me["shoe_events"]] == ["off", "on"], me
         assert ma["foot_sink_mean_m"] > 0.005 and mb["plow_work_j"] > 0 and mc["foot_sink_by_soil"]["mud_strip"]["stances"] > 0, (ma, mb, mc)
         print(f"    무른 흙 (C++ 코어 lockstep = sim.runner): rough_rut firm 침하 {100 * ma['foot_sink_mean_m']:.1f} cm, "

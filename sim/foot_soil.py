@@ -53,6 +53,7 @@ RINGS = 24                 # 지지력 적분 고리 수
 MAX_SOILS, MAX_REGIONS = 4, 8   # 흙 종류(기본 포함), 지역 수 (rt/shm_layout.h와 같다)
 PLASTIC_CELL = 0.01        # 소성 지도 칸 (m)
 LIFT_GAP = 0.002           # 받침판에서 이만큼 떨어지면 발을 든 것으로 본다 (m)
+OFF_TERRAIN_DROP = 10.0    # 지형 (heightfield) 밖의 흙 표면: 이만큼 아래 (흙이 없다. 받침판이 사라져 발이 떨어진다)
 
 
 def soil_params(cfg):
@@ -287,7 +288,9 @@ class FootSoil:
 
     # ---- 흙 표면 ----
     def surface(self, x, y):
-        """원래 흙 표면 높이: MuJoCo 지형 heightfield의 쌍선형 보간 (지형 창이면 창 위치 기준)."""
+        """원래 흙 표면 높이: MuJoCo 지형 heightfield의 쌍선형 보간 (지형 창이면 창 위치 기준).
+        지형 밖이면 OFF_TERRAIN_DROP 아래 (흙이 없다). 전에는 인덱스를 끝값으로 잘라 땅 끝 높이를 이어 써서, 받침판이 생겨
+        로봇이 땅 밖 허공을 그냥 걸어갔다 (단단한 땅이면 떨어진다). 지형 창은 로봇을 따라오므로 땅 안에서는 발이 늘 창 안이다."""
         d = self.sim.data
         hx, hy, hz = self.hsize
         cx, cy, cz = self.gpos
@@ -297,6 +300,8 @@ class FootSoil:
         nr, nc = self.hnrow, self.hncol
         col = (x - cx + hx) / (2.0 * hx) * (nc - 1)
         row = (y - cy + hy) / (2.0 * hy) * (nr - 1)
+        if col < 0.0 or col > nc - 1 or row < 0.0 or row > nr - 1:
+            return cz - OFF_TERRAIN_DROP
         c0 = min(max(int(math.floor(col)), 0), nc - 2)
         r0 = min(max(int(math.floor(row)), 0), nr - 2)
         fx = min(max(col - c0, 0.0), 1.0)

@@ -49,6 +49,7 @@ HELP = """명령 (좌표는 세계 좌표 m: 원점 = 로봇 출발점, +x = 처
   drone on / drone off           촬영 드론 등장 / 퇴장 (시나리오 drone)
   soil <hard|firm|soft|mud>      흙 상태 (Chrono SCM, 무른 흙 foot_soil이면 로봇 발의 기본 흙도. 지역 흙은 그대로)
   shoe on / shoe off             로봇 설피 신기 / 벗기 (시나리오 foot_soil.shoe가 있을 때, @T 가능)
+  cliff off / cliff on           로봇 절벽 감시 끄기 / 켜기 (--cliff-guard 실행. 끄면 절벽 앞에서도 멈추지 않는다, @T 가능)
   freeze / resume                일시정지 / 재개 (freeze는 @T 가능)
   end                            시험 종료 (기록·MOP 저장, @T 가능)
   release / take                 제어권 내놓기 (관찰 콘솔이 됨) / 다시 받기
@@ -166,6 +167,7 @@ class Console:
                 if self.has_control and owner != str(self.entity):
                     self.has_control = False
                     self.out(f"  제어권이 풀렸다 (지금 제어: {owner or '없음'}). 다시 받으려면 take")
+                self._cliff_notice(self.report)
                 if self.watch and self.report_rx >= self.next_watch:      # 보고는 0.2 s마다, 표시는 1 s마다
                     self.next_watch = self.report_rx + 1.0
                     self.out(self.format_report())
@@ -264,6 +266,28 @@ class Console:
                 return "제어권을 내놓았다 (관찰)"
         return f"{result} {body.get('reason_code', '')} {body.get('detail', '')}".rstrip()
 
+    def _cliff_notice(self, r):
+        """절벽 감시 상태가 바뀌면 watch와 상관없이 바로 알린다 (경고 / 멈춤 / 해제)."""
+        cg = r.get("cliff_guard") or {}
+        state = ("off" if cg.get("enabled") is False else "stop" if cg.get("stop") else "warn" if cg.get("warn") else None) if cg else None
+        prev = getattr(self, "_cliff_state", None)
+        if state == prev:
+            return
+        self._cliff_state = state
+        t = r.get("t_sim", 0.0)
+        kind = "낭떠러지" if cg.get("kind") == "drop" else "땅 끝"
+        dist = "" if cg.get("dist") is None else f" {cg['dist']:.2f} m"
+        if state == "off":
+            self.out(f"  [주의 t={t:.1f}] 절벽 감시가 꺼졌다. 절벽 앞에서도 멈추지 않는다 (다시 켜기: cliff on)")
+        elif prev == "off":
+            self.out(f"  [알림 t={t:.1f}] 절벽 감시를 다시 켰다")
+        if state == "warn":
+            self.out(f"  [경고 t={t:.1f}] 앞{dist}에 절벽 ({kind})! 더 가면 멈춘다")
+        elif state == "stop":
+            self.out(f"  [경고 t={t:.1f}] 절벽 ({kind}) 앞{dist}에서 멈췄다. 앞으로는 못 간다: cmd -0.2 (뒤로) 또는 cmd 0 0.5 (돌기)")
+        elif prev in ("warn", "stop"):
+            self.out(f"  [알림 t={t:.1f}] 절벽 경고 해제: 앞으로 갈 수 있다")
+
     def format_report(self):
         r = self.report
         if r is None:
@@ -286,6 +310,12 @@ class Console:
                      else f"  발 침하 {sm['sink_cm']:.1f} cm") + shoe
             if sm.get("holding"):
                 text += "  [무른 흙에서 멈춤: shoe on 뒤 cmd로 다시 출발]"
+        cg = r.get("cliff_guard")                     # 로봇이 본 절벽
+        if cg and cg.get("enabled") is False:
+            text += "  [절벽 감시 꺼짐]" + ("" if cg.get("dist") is None else f" (앞 {cg['dist']:.2f} m 절벽)")
+        elif cg and cg.get("warn"):
+            kind = "낭떠러지" if cg.get("kind") == "drop" else "땅 끝"
+            text += f"  절벽! 앞 {cg['dist']:.2f} m ({kind})" + ("  [앞으로 못 감: 뒤로 가거나 돌기]" if cg.get("stop") else "")
         dr = r.get("drone")
         if dr:
             text += f"  drone:{dr['state']}" + (f" x={dr['x']:.1f} y={dr['y']:.1f} z={dr['z']:.1f}" if dr["state"] == "on" else "")
@@ -396,6 +426,10 @@ def parse_command(line, pose=None, now=None):
         if not a or a[0] not in ("on", "off"):
             raise ValueError("shoe on 또는 shoe off")
         body, kind = {"worn": a[0] == "on"}, P.SET_SHOE
+    elif op == "cliff":
+        if not a or a[0] not in ("on", "off"):
+            raise ValueError("cliff on 또는 cliff off")
+        body, kind = {"on": a[0] == "on"}, P.SET_CLIFF_GUARD
     elif op in ("freeze", "resume", "end"):
         body, kind = {}, {"freeze": P.FREEZE, "resume": P.RESUME, "end": P.STOP}[op]
     elif op == "ahead":

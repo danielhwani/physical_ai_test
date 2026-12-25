@@ -48,11 +48,15 @@ def main():
                 continue
             last_step = ls["step"]
             while pending and pending[0][0] <= ls["t"] + 1e-6:
-                _, vx, wz = pending.pop(0)
-                node.set_command(vx, wz)
+                tc, vx, wz = pending.pop(0)
+                if vx is None:                 # 운용자 설정 (절벽 감시 켜기·끄기)
+                    node.apply_setting(*wz, t=tc)
+                else:
+                    node.set_command(vx, wz)
             cmd = node.step(ls)
             view.write_est(ls["t"], node.est, node.clock.cmd_f,
-                           node.soil_monitor.report(ls["t"]) if node.soil_monitor is not None else None)                      # 진단용 (기록, 화면 정렬). 명령보다 먼저 써서 lockstep에서 빠지지 않게
+                           node.soil_monitor.report(ls["t"]) if node.soil_monitor is not None else None,
+                           node.cliff_guard.report(ls["t"]) if node.cliff_guard is not None else None)                      # 진단용 (기록, 화면 정렬). 명령보다 먼저 써서 lockstep에서 빠지지 않게
             view.write_cmd(cmd)
     finally:
         if scans is not None:

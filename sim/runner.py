@@ -99,6 +99,17 @@ def parse_value(text):
     return yaml.safe_load(text)
 
 
+def enable_cliff_guard(scn):
+    """--cliff-guard: 로봇 쪽 절벽 감시 (control/cliff_guard.py)를 켠다. LiDAR 지형 인지가 있어야 한다 (없으면 front_lidar를 켠다)."""
+    ctrl = scn.setdefault("controller", {})
+    p = ctrl.get("perception")
+    if not isinstance(p, dict):
+        p = ctrl["perception"] = {"sensor": "front_lidar"}
+    if not isinstance(p.get("cliff_guard"), dict):
+        p["cliff_guard"] = {}
+    return scn
+
+
 def apply_overrides(scn, sets):
     """시나리오 dict에 'a.b.c=값' 목록을 적용한다. 없는 키는 오류 (오타로 조용히 무시되는 것을 막는다).
     원래 시나리오에서 값이 null인 절 아래에는 새 키를 만들 수 있다 (켜고 끄는 선택 기능용, 예: controller.perception).
@@ -270,6 +281,8 @@ class Simulation:
         self.link_jitter = make_link_jitter(link, self.scn.get("seed", 0))   # 통계적 추가 지연, 손실 (없으면 None: 고정 지연)
         self.command = (0.0, 0.0)     # 운용자 이동 명령 (마지막 값)
         self.events = sorted((dict(e) for e in self.scn.get("events", [])), key=lambda e: e["t"])
+        if any(e["action"] == "set_cliff_guard" for e in self.events) and getattr(self.controller, "cliff_guard", None) is None:
+            raise ValueError("set_cliff_guard 이벤트는 절벽 감시가 켜진 실행에서만 (--cliff-guard 또는 controller.perception.cliff_guard)")
         if any(e["action"] == "set_shoe" for e in self.events) and (self.foot_soil is None or not self.foot_soil.shoe):
             raise ValueError("set_shoe 이벤트는 foot_soil.shoe (설피 크기)가 있어야 한다")
         self.event_log = []         # 적용된 이벤트 (applied_t 포함). 콘솔 이벤트까지 넣어 다시 실행할 수 있는 시나리오를 만든다
@@ -320,6 +333,11 @@ class Simulation:
                     self.foot_soil.set_base_soil(e["soil"], e.get("preset", "custom"))
             elif e["action"] == "set_shoe":         # 설피 신기 / 벗기 (foot_soil.shoe)
                 self.foot_soil.set_shoe(e["worn"], self.data.time)
+            elif e["action"] == "set_cliff_guard":  # 운용자 설정 -> 보행 알고리즘: 절벽 감시 켜기·끄기
+                if self.remote is not None:
+                    self.remote.publish_setting("cliff_guard", bool(e["enabled"]), self.data.time)
+                else:
+                    self.controller.apply_setting("cliff_guard", bool(e["enabled"]), self.data.time)
             elif e["action"] == "freeze":
                 self.frozen = True
             elif e["action"] == "stop":
@@ -337,6 +355,8 @@ class Simulation:
                 desc += f" {e.get('preset', 'custom')}"
             elif e["action"] == "set_shoe":
                 desc += " on" if e["worn"] else " off"
+            elif e["action"] == "set_cliff_guard":
+                desc += " on" if e["enabled"] else " off"
             elif e["action"] in ("inject_fault", "clear_fault"):
                 desc += f" {e['fault']}" + (f" {e['duration']:g}s" if e.get("duration") else "")
             self.last_event = (self.data.time, desc)
@@ -549,6 +569,8 @@ class Simulation:
 def run(args):
     scenario = args.scenario if isinstance(args.scenario, dict) else load_yaml(args.scenario)
     scenario = apply_overrides(scenario, getattr(args, "set", None))
+    if getattr(args, "cliff_guard", False):
+        enable_cliff_guard(scenario)
     if getattr(args, "no_vehicles", False) and scenario.pop("vehicles", None):
         print("--no-vehicles: 시나리오의 차 (vehicles)를 빼고 돌린다 (CPU 여유가 없을 때)")
     if scenario.get("vehicles"):              # 차마다 별도 Chrono 프로세스 (sim/vehicle_fleet.py): 맵 서버로 자국을 주고받고 실시간으로 달린다
@@ -634,6 +656,13 @@ def run(args):
     viewer = bridge = None
     displays, helpers = [], []   # 창(닫으면 시험 종료) / 보조 프로세스(끝나면 정리)
 
+    def _cleanup_helpers():      # 오류로 끝나도 보조 프로세스 (별도 두뇌 노드 등)를 남기지 않는다 (남으면 다음 실행에 끼어든다)
+        for p in [p for _, p in displays] + helpers:
+            if p.poll() is None:
+                p.terminate()
+    import atexit
+    atexit.register(_cleanup_helpers)
+
     def dis_tick():              # 창·두뇌 노드를 기다리는 동안에도 콘솔 요청에 응답한다 (접속, 생존 신호)
         if getattr(sim, "dis", None) is not None:
             sim.dis.poll(); sim.dis.after_events()
@@ -681,6 +710,9 @@ def run(args):
             if getattr(sim.controller, "soil_monitor", None) is not None:   # 노드의 무른 흙 알아채기 보고를 받아 상태·MOP로
                 from control.soil_monitor import SoilMirror
                 sim.soil_remote = SoilMirror()
+            if getattr(sim.controller, "cliff_guard", None) is not None:    # 노드의 절벽 감시 보고 -> 상태·MOP
+                from control.cliff_guard import CliffMirror
+                sim.cliff_remote = CliffMirror()
             scn_path = out / "scenario_effective.yaml"         # --set 반영된 시나리오를 노드에도 그대로 넘긴다
             scn_path.write_text(yaml.safe_dump(scenario, allow_unicode=True, sort_keys=False))
             helpers.append(launch_controller_node(out, scn_path, args.policy, viz=True))   # 지형 인지일 때만 실제로 발행
@@ -699,6 +731,7 @@ def run(args):
 
     ctrl_dt = sim.decim * m.opt.timestep
     energy_total, fell_at = 0.0, None
+    cliff_printed = 0                         # 터미널에 알린 절벽 감시 이벤트 수
     start_xy = d.qpos[:2].copy()
     terrain0 = sim.terrain.applied.copy()     # 지면 변형량 MOP 기준
     est_err_v, est_err_yaw = [], []           # 추정 오차 (판정자 쪽에서만 참값과 비교)
@@ -797,6 +830,9 @@ def run(args):
             if getattr(sim, "soil_remote", None) is not None:
                 for r in sim.remote.take_soil():
                     sim.soil_remote.update(r)
+            if getattr(sim, "cliff_remote", None) is not None:
+                for r in sim.remote.take_cliff():
+                    sim.cliff_remote.update(r)
             ref = truth_hist.get(round(est["t"], 6)) if est else None
             if ref is not None:
                 yaw_err = (est["yaw"] - ref[1] + np.pi) % (2 * np.pi) - np.pi
@@ -862,9 +898,17 @@ def run(args):
                     late += 1
                     max_lag = max(max_lag, lag)
 
-            if sim.fallen(roll, pitch):
+            cliff = getattr(sim.controller, "cliff_guard", None) if sim.remote is None else getattr(sim, "cliff_remote", None)
+            if cliff is not None and len(cliff.events) > cliff_printed:     # 절벽 감시: 경고·멈춤·해제를 터미널에 바로
+                from control.cliff_guard import event_text
+                for ev in cliff.events[cliff_printed:]:
+                    print(event_text(ev))
+                cliff_printed = len(cliff.events)
+            if fell_at is None and sim.fallen(roll, pitch):
                 fell_at = d.time
-                print(f"[t={d.time:6.2f}] FALL detected")
+                print(f"[t={d.time:6.2f}] FALL detected" + (f" (--after-fall: {args.after_fall:g}초 더 돌린다)"
+                                                           if getattr(args, "after_fall", 0.0) > 0 else ""))
+            if fell_at is not None and d.time >= fell_at + getattr(args, "after_fall", 0.0) - 1e-9:
                 break
             if sim.stop_requested:
                 print(f"[t={d.time:6.2f}] stopped (DIS)")
@@ -909,6 +953,9 @@ def run(args):
     if guard is not None:                     # 차 감시 (로봇 쪽): 선 횟수, 기다린 시간, 서고 다시 걸은 시각 (점 수)
         mop["guard_holds"], mop["guard_hold_s"] = guard.holds, round(guard.hold_s, 2)
         mop["guard_events"] = guard.events
+    cliff = getattr(sim.controller, "cliff_guard", None) if sim.remote is None else getattr(sim, "cliff_remote", None)
+    if cliff is not None:                     # 절벽 감시 (로봇 쪽): (시각, warn/stop/clear, 거리, 종류), 가장 가까운 거리, 막힌 시간
+        mop.update(cliff.mop())
     soilmon = getattr(sim.controller, "soil_monitor", None) if sim.remote is None else getattr(sim, "soil_remote", None)
     if soilmon is not None:                   # 무른 흙 알아채기 (로봇 쪽): 추정 침하, 경고 켜짐/꺼짐 (시각, 종류, cm)
         mop.update(soilmon.mop())
@@ -1029,6 +1076,10 @@ def main():
                     help="콘솔이 모두 5초 넘게 조용하면(통신 두절): STOP = 로봇 이동 명령 0 (기본), CONTINUE = 그대로")
     ap.add_argument("--set", action="append", metavar="KEY=VALUE",
                     help="시나리오 값 바꾸기 (여러 번 가능). 예: --set chrono.scm.soil.bekker_kphi=2e7")
+    ap.add_argument("--cliff-guard", action="store_true",
+                    help="절벽 감시 켜기: LiDAR로 앞에 땅이 끊기거나 크게 내려가는 곳이 보이면 경고하고 앞으로 가지 않는다 (control/cliff_guard.py)")
+    ap.add_argument("--after-fall", type=float, default=0.0, metavar="S",
+                    help="넘어진 뒤 S초 더 돌리고 끝낸다 (화면으로 넘어지는 모습을 보려고. MOP fell_at_s는 처음 넘어진 시각, 기본 0)")
     args = ap.parse_args()
     from control.robot_msgs import set_mode
     set_mode(getattr(args, "ros_msg", None))

@@ -226,6 +226,7 @@ class Ros2StreamPublisher:
         self._TwistS = TwistStamped
         # 시나리오 이벤트의 운용자 명령은 시각을 붙여 보낸다 (노드가 그 시각 상태부터 적용 -> 같은 프로세스와 같은 결과)
         self.pub_cmd_vel = self.node.create_publisher(TwistStamped, "/cmd_vel_stamped", 10)
+        self.pub_setting = self.node.create_publisher(self._String, "/control/setting", 10)   # 운용자 설정 (절벽 감시 켜기·끄기)
         self.latest_cmd = self.latest_est = None
         self.cmds = []
         self._rx = 0                                  # 받은 메시지 수 (spin_some이 큐가 비었는지 판단)
@@ -235,6 +236,8 @@ class Ros2StreamPublisher:
         # 무른 흙 알아채기 보고 (두뇌 control/soil_monitor.py SoilMonitor.report, JSON). 받은 순서대로 쌓아 두고 take_soil로 꺼낸다
         self.soil_reports = []
         self.node.create_subscription(self._String, "/control/soil", self._on_soil, 50)
+        self.cliff_reports = []                       # 절벽 감시 보고 (두뇌 control/cliff_guard.py CliffGuard.report, JSON)
+        self.node.create_subscription(self._String, "/control/cliff", self._on_cliff, 50)
 
     def _on_low_cmd(self, msg):
         cmd = self.codec.cmd(msg)
@@ -254,6 +257,14 @@ class Ros2StreamPublisher:
     def _on_soil(self, msg):
         self.soil_reports.append(json.loads(msg.data))
 
+    def _on_cliff(self, msg):
+        self.cliff_reports.append(json.loads(msg.data))
+
+    def take_cliff(self):
+        """받은 절벽 감시 보고들 (받은 순서), 꺼내면 비운다."""
+        out, self.cliff_reports = self.cliff_reports, []
+        return out
+
     def take_soil(self):
         """받은 무른 흙 보고들 (받은 순서), 꺼내면 비운다."""
         out, self.soil_reports = self.soil_reports, []
@@ -272,6 +283,9 @@ class Ros2StreamPublisher:
         js = self._JS2()
         js.header.stamp, js.name, js.position, js.velocity = stamp, self.joints, ls["q"], ls["dq"]
         self.pub_meas_js.publish(js)
+
+    def publish_setting(self, name, value, t):
+        self.pub_setting.publish(self._String(data=json.dumps({"t": float(t), "name": name, "value": value})))
 
     def publish_cmd_vel(self, vx, yaw_rate, t):
         msg = self._TwistS()

@@ -1456,6 +1456,19 @@ python -m sim.runner scenarios/two_cars_cross.yaml --godot --set foot_soil.prese
 - **땅의 모양**: MuJoCo 지형 (높이 지도)이 정한다 (요철, 차가 낸 바퀴 자국). `foot_soil`이 없으면 이 모양이 곧 단단한 바닥이다.
 - **흙**: `foot_soil`을 켜면 발이 그 지형 표면에서부터 흙의 단단함만큼 파고든다 (발 아래 받침판을 내린다). 흙은 표면부터 아래로
   같은 성질이 이어진다고 보고, 밑에 단단한 바닥층은 따로 없다. 빠지는 깊이는 발이 누르는 힘과 흙의 지지력 (Bekker 식)이 같아지는 곳이다.
+- **땅 밖** (2026-12-25 고침): 지형 (높이 지도) 밖에는 흙도 없다. 받침판을 10 m 아래로 치워 발이 떨어진다 (단단한 땅과 같다).
+  전에는 흙 표면 함수가 인덱스를 끝값으로 잘라 땅 끝 높이를 이어 써서, 흙을 켜면 로봇이 땅 밖 허공을 그냥 걸어갔다 (화면에는 땅이 없는데).
+  물리 엔진의 원칙대로 부딪힐 형상이 없으면 떨어진다: Gazebo의 높이 지도·메쉬 지형도 범위 밖에서 떨어진다 (기본 `ground_plane`과
+  MuJoCo `plane`은 충돌 형상이 무한 평면이라 계속 선다). 이 프로젝트 지형은 크기가 정해진 높이 지도 (`hfield`)라 높이 지도 지형과 같다.
+  `sim/foot_soil.py` `surface`, C++ 코어 `FootSoil::surface`. 시험: `test_foot_soil.py` `test_walking_off_the_terrain_falls`,
+  `test_rt_core.py` `test_foot_soil_matches_runner` (땅 밖으로 떨어지는 실행도 C++ = Python).
+- **넘어진 뒤 더 보기** (`--after-fall S`, `sim.runner`와 `sim.rt_link` 둘 다): 러너는 넘어짐을 알아채면 시험을 끝내서, 떨어지는 장면은 화면에
+  안 보였다. `--after-fall 3`이면 넘어진 뒤 3초 더 돌리고 끝낸다 (MOP `fell_at_s`는 처음 넘어진 시각 그대로, 기본 0 = 예전처럼 바로 끝).
+  ```bash
+  python -m sim.runner scenarios/soft_shoe_console.yaml --godot --after-fall 3 \
+      --set 'terrain.size=[5.0, 5.0]' --set 'events=[{t: 1.0, action: set_command, vx: 0.35, yaw_rate: 0.0}]' --set duration=30
+  ```
+  (땅 ±5 m, 1초에 0.35 m/s로 출발 -> 약 17초에 땅 끝에서 떨어진다. `sim.rt_link`도 같은 옵션. lockstep이면 정한 스텝에서 반복을 끝낸다)
 - **preset과 soil**: `preset`이 흙 값 묶음 전체 (kphi, 지수 n, 마찰각 등)를 채우고, `soil`은 그중 준 값만 덮어쓴다.
   위 명령은 "마찰 등은 보통 흙과 같고 눌림에 대한 단단함만 두 배인 흙" 하나를 땅 전체에 쓴다.
 
@@ -1964,6 +1977,70 @@ python -m sim.rt_link scenarios/flat_trot.yaml --set foot_soil.preset=soft --loc
 - 처음 구현(발에 흙 반력을 외력으로 직접 걸기)은 버렸다: 미끄럼 거리를 스프링처럼 다뤄 착지 때 앞으로 미끄러진 발이 뒤로 밀 때 힘 없이 돌아갔고,
   마찰을 명시적 힘으로 세게 주면 불안정했다 (단단한 흙에서도 걷지 못함).
 
+## 절벽 감시 (선택 기능 `--cliff-guard`, 2026-12-25)
+
+땅 끝에서 떨어지게 고친 뒤 (위 "땅 밖"), 로봇이 LiDAR로 앞에 땅이 끊기거나 크게 내려가는 곳을 보고 **경고하고 멈추게** 했다.
+로봇 쪽 기능 (`control/cliff_guard.py`)이라 로봇이 아는 값만 쓴다: 센서 좌표 점군, 장착 위치, 추정 자세. 지형 참값은 모른다.
+
+```bash
+python -m sim.runner scenarios/soft_shoe_console.yaml --godot --cliff-guard \
+    --set 'terrain.size=[5.0, 5.0]' --set 'events=[{t: 1.0, action: set_command, vx: 0.35, yaw_rate: 0.0}]' --set duration=40
+```
+`--cliff-guard`는 `controller.perception.cliff_guard: {}`를 넣는 것과 같다 (지형 인지가 없으면 `front_lidar`도 켠다). `sim.rt_link`도 같은 옵션.
+시나리오 파일에 직접 쓰면 값도 바꿀 수 있다: `perception: {sensor: front_lidar, cliff_guard: {warn: 1.3, stop: 1.0, drop: 0.2}}`.
+
+**어떻게 보나**: 스캔마다 몸통 앞 통로 (폭 ±0.3 m)의 점만 본다.
+- 기준 땅: 바로 앞 0.35~0.6 m 점 높이의 중앙값. 여기에 점이 없으면 이미 끝에 서 있다.
+- **낭떠러지** (`drop`): 그보다 먼 점 중 기준 땅보다 20 cm 넘게 낮은 점. 깊은 도랑, 계단 아래.
+- **땅 끝** (`edge`): 광선이 아무것도 맞지 않으면 점이 없다. 평지면 통로로 약 2 m까지 땅 점이 찍히는데 (그보다 먼 곳은 LiDAR 줄이 성김),
+  땅 점이 닿는 가장 먼 거리가 1.5 m보다 짧고 그 너머에 아무 점도 없으면 거기서 땅이 끊긴 것이다. 앞에 벽·차가 있으면 그쪽에서 점이
+  돌아오므로 끊김으로 보지 않는다.
+- 절벽이 1.3 m보다 가까우면 **경고**, 1.0 m보다 가까우면 **앞으로 가지 않는다** (뒤로 가기와 돌기는 받아 돌려 나올 수 있다).
+  두 번 연속 스캔이면 켜고 세 번 연속 안 보이면 끈다 (걸음에 몸이 숙여져 잠깐 짧게 보이는 것을 거른다).
+  끄는 거리는 더 멀다 (경고 1.5 m, 멈춤 1.1 m). 처음에는 같은 거리로 껐더니 뒤로 물러날 때 1.3 m 언저리에서 경고가 꺼졌다 켜졌다 했다.
+
+**경고가 보이는 곳**
+| 곳 | 보이는 것 |
+|---|---|
+| 시뮬레이터 터미널 | 바뀔 때 한 줄씩: `[t= 12.90] 경고: 앞 1.18 m에 절벽 (땅 끝)`, `[t= 13.80] 경고: 절벽 (땅 끝) 앞 0.96 m에서 멈춤. 앞으로는 못 간다 (뒤로 가거나 돌기)`, `[t= 22.20] 절벽 경고 해제` |
+| Godot 화면 | 상태 글 맨 위에 경고 색으로 `!! WARNING: CLIFF AHEAD (EDGE) 0.96 m !!` + `STOPPED - forward blocked. Back up (cmd -0.2) or turn (cmd 0 0.5)` (낭떠러지면 `DROP`) |
+| DIS 콘솔 | `watch`를 안 켜도 바뀔 때 바로: `[경고 t=13.8] 절벽 (땅 끝) 앞 0.96 m에서 멈췄다. 앞으로는 못 간다: cmd -0.2 (뒤로) 또는 cmd 0 0.5 (돌기)`, 해제되면 `[알림] 절벽 경고 해제`. `status`에도 `절벽! 앞 0.96 m (땅 끝)` |
+| RViz 상태 글 | `CLIFF_EDGE\|dist=0.96m\|STOPPED` |
+| MOP | `cliff_events` ([시각, warn / stop / clear, 거리 m, edge / drop]), `cliff_closest_m`, `cliff_blocked_s` |
+
+멈춘 뒤에는 콘솔에서 `cmd -0.2` (뒤로) 하거나 `cmd 0 0.5` (돌기)로 빠져나온다. `cmd 0.3`처럼 앞으로 가라고 해도 절벽이 보이는 동안은 서 있는다.
+
+**운용자가 끄기·켜기** (DIS 콘솔 `cliff off` / `cliff on`, 이벤트 `{action: set_cliff_guard, enabled: false}`)
+- `cliff off`: 운용자 책임으로 안전 기능을 끈다. 그 뒤 `cmd 0.3`이면 앞으로 가서 떨어진다. 거리는 계속 재서 화면에 보여 준다.
+- `cliff on`: 다시 켠다. 절벽이 가까우면 곧바로 다시 멈춘다 (땅 끝 0.8 m 앞에서 켜니 0.1초 뒤 멈춤).
+- 꺼 둔 동안 늘 보인다: Godot 맨 위 `!! CLIFF GUARD OFF (operator) - will NOT stop at edges !!  cliff 0.82 m (EDGE)`,
+  콘솔 `[주의] 절벽 감시가 꺼졌다. 절벽 앞에서도 멈추지 않는다 (다시 켜기: cliff on)`와 `status`의 `[절벽 감시 꺼짐]`,
+  터미널 `주의: 절벽 감시를 껐다 (운용자)`. MOP `cliff_events`에 `guard_off` / `guard_on`, `cliff_guard_off_s` (꺼 둔 시간).
+  떨어졌을 때 감시를 끄고 떨어진 것인지 기록으로 안다.
+- `--cliff-guard` 없이 띄운 실행에서는 거부한다 (`DENIED NO_CLIFF_GUARD`). `@T`로 예약할 수 있고, 기록 (`scenario_replay.yaml`)으로 다시 돌리면 비트 단위로 같다.
+- 두뇌까지 가는 길: 이동 명령과 같은 길, 같은 시각 규칙 ("그 시각 이후 첫 로봇 상태부터"). 같은 프로세스는 바로,
+  shm은 운용자 명령 고리 (`OpEntry`에 `kind`, `value`를 더함: kind 1 = 절벽 감시), ROS는 `/control/setting` (JSON `{"t", "name", "value"}`).
+- 이벤트 키 이름이 `on`이 아니라 `enabled`인 까닭: YAML에서 `on: false`의 키 `on`은 참/거짓 값 (True)으로 읽힌다.
+- 확인 (땅 끝 x 5 m, 13.8초 멈춤 -> 16초 `cliff off` -> 16.5초 `cmd 0.3`): 같은 프로세스, `--controller-node`, `sim.rt_link`
+  (같은 프로세스 / shm / ROS) 모두 19.68초에 떨어짐. 시험: `test_dis_console.py`의 `test_cliff_guard_off_and_on`.
+
+**결과** (lockstep)
+| 지형 | 감시 없음 | `--cliff-guard` |
+|---|---|---|
+| 땅 끝 x 5 m (흙 / 단단한 땅) | 17초 x 5.15 m에서 떨어짐 | 12.3초 경고 (1.21 m), 13.3초 멈춤 (0.96 m), x 4.18 m에 서 있음 |
+| 깊이 30 cm 도랑 (x 3 m부터) | 10.4초 도랑에 넘어짐 | 8.4초 경고 (`drop`, 1.12 m), 8.7초 멈춤, x 2.61 m |
+| 평지, 요철+바퀴 자국, 바퀴 자국 건너기, 3·5 cm 자국 (각도 3가지), 요철 길 40초 | | 경고 0번 (거짓 경고 없음) |
+
+같은 프로세스, `--brain shm`, `--brain ros`, `sim.runner --controller-node` 모두 같은 결과다. 별도 프로세스 두뇌는 보고를 보내고
+(shm: `Estimate.cliff` 비트 묶음, ROS: `/control/cliff` JSON) 관리 프로세스의 `CliffMirror`가 화면·콘솔·MOP를 다시 만든다.
+공유 메모리 규약은 16 -> 17 (`Estimate`의 안 쓰던 `pad` 자리에 `cliff`, `OpEntry`에 `kind`, `value`). C++ 코어를 다시 빌드해야 한다 (`python -m sim.rt_link --build`).
+
+**정한 것**
+- 멈추기만 하고 스스로 돌아 나가지는 않는다: 어디로 갈지는 운용자가 정한다 (무른 흙 멈춤과 같은 생각).
+- 낮은 턱 (20 cm 미만) 내려가기는 막지 않는다: 이 보행기가 내려갈 수 있는 높이다.
+- 시험: `test_perception.py`의 `test_cliff_guard_stops_before_edge_and_drop` (땅 끝·도랑에서 멈추고 뒤로 가기는 따른다),
+  `test_cliff_guard_no_alarm_on_rough_and_ruts`.
+
 ## ONNX 정책 탑재
 
 정책 = `policy.onnx` + `card.yaml`. 실행: `--policy <card.yaml>`. 카드에 없는 항목은 로봇 명세를 따른다.
@@ -2025,6 +2102,7 @@ python -m sim.rt_link scenarios/flat_trot.yaml --set foot_soil.preset=soft --loc
 | 지형 | `rut <x> [폭] [깊이]`, `ridge <x> [폭] [높이]`, `bump <x> <y> [높이] [반지름]`, `patch <JSON>`, `ahead rut|ridge|bump <앞> ...` (로봇 정면 기준) |
 | 고장 | `fault lidar <초>`, `fault link <초> [damp]`, `fault imu <초> [gyro=..] [att=..]`, `fault battery <초> [비율]`, `clear <이름>` |
 | 흙·설피 | `soil <hard|firm|soft|mud>`, `shoe on` / `shoe off` (시나리오 `foot_soil.shoe`가 있을 때, 각 발이 다음에 디딜 때부터) |
+| 절벽 감시 | `cliff off` / `cliff on` (`--cliff-guard`로 띄운 실행. 끄면 절벽 앞에서도 멈추지 않는다. 아래 "절벽 감시") |
 | 개체 | `spawn [속도]`, `spawn ahead [간격] [속도]`, `despawn` (Chrono 차), `spawn <이름>` / `remove <이름>` (별도 프로세스 차), `drone on` / `drone off` |
 | 실행 | `freeze` / `resume`, `end` (종료·기록 저장), `release` / `take` (제어권) |
 | 보기 | `status` (마지막 주기 보고: 시각, 위치, 명령, 고장, 차, 무른 흙 침하·경고·멈춤, 설피), `watch` (1초마다 계속), `help`, `quit` |

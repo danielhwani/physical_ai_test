@@ -13,6 +13,8 @@
 7. 무른 흙 알아채기 (control/soil_monitor.py): 로봇이 LiDAR 흙 표면과 다리로 잰 발바닥으로 추정한 침하가 실제 침하와 맞고,
    단단한 땅에서는 경고가 없고, 무른 흙에서 설피를 벗으면 경고가 켜지고 다시 신으면 꺼진다 (scenarios/soft_shoe.yaml).
    경고가 켜지면 서서 기다리고, 운용자가 이동 명령을 다시 보내면 걷는다
+8. 절벽 감시 (control/cliff_guard.py): 땅 끝 (점이 안 돌아옴)과 깊은 도랑 (낭떠러지) 앞에서 경고하고 멈춰 떨어지지 않는다.
+   뒤로 가라는 명령은 따른다. 요철·바퀴 자국 지형에서는 경고가 없다
 """
 import contextlib
 import copy
@@ -249,6 +251,53 @@ def test_soil_monitor_estimates_sink_and_alerts():
     assert [k for _, k, _ in hold] == ["hold", "go"] and 8.0 < hold[0][0] < 13.0 and abs(hold[1][0] - 13.5) < 0.05, hold
     print("    추정 / 실제 침하 (cm): " + ", ".join(f"{n} {e * 100:.1f} / {t * 100:.1f}" for n, (e, t, _) in res.items())
           + f" | soft_shoe 경고 {ev}, 멈춤 {hold}")
+
+
+def _cliff_run(scn, until, vx_events):
+    from sim.runner import Simulation, enable_cliff_guard
+    scn = enable_cliff_guard(copy.deepcopy(scn))
+    scn["duration"], scn["events"] = until, vx_events
+    sim = Simulation(scn)
+    fell = None
+    with contextlib.redirect_stdout(io.StringIO()):
+        while sim.data.time < until and fell is None:
+            _, _, r, pi = sim.step_control()
+            if sim.fallen(r, pi):
+                fell = round(sim.data.time, 2)
+    g, x = sim.controller.cliff_guard, float(sim.data.qpos[0])
+    sim.close()
+    return fell, x, g
+
+
+def test_cliff_guard_stops_before_edge_and_drop():
+    go = [{"t": 1.0, "action": "set_command", "vx": 0.35, "yaw_rate": 0.0}]
+    edge = yaml.safe_load((ROOT / "scenarios/flat_trot.yaml").read_text())
+    edge["terrain"]["size"] = [5.0, 5.0]                                    # 땅 끝 x 5 m (그 너머 점이 안 돌아온다)
+    back = go + [{"t": 20.0, "action": "set_command", "vx": -0.2, "yaw_rate": 0.0}]
+    fell, x, g = _cliff_run(edge, 26.0, back)
+    kinds = [(k, d) for _, k, d, _ in g.events]
+    assert fell is None and 0.6 < g.closest < 1.0, (fell, x, g.events, g.closest)
+    assert [k for k, _ in kinds][:2] == ["warn", "stop"] and all(e[3] == "edge" for e in g.events[:2]), g.events
+    assert x < 4.0, x                                                       # 뒤로 가라는 명령은 따랐다 (20초부터)
+    trench = yaml.safe_load((ROOT / "scenarios/flat_trot.yaml").read_text())   # 깊이 30 cm 도랑 (x 3~5 m)
+    trench["terrain"]["z_range"] = [-0.4, 0.4]
+    trench["terrain"]["patches"] = [{"kind": "rut", "start": [4.0, -8.0], "end": [4.0, 8.0], "width": 2.0, "depth": 0.3,
+                                     "profile": "box"}]
+    fell2, x2, g2 = _cliff_run(trench, 20.0, go)
+    assert fell2 is None and x2 < 3.0 and [e[1] for e in g2.events][:2] == ["warn", "stop"] and g2.events[0][3] == "drop", \
+        (fell2, x2, g2.events)
+    print(f"    땅 끝 x 5 m: {g.events}, 가장 가까이 {g.closest:.2f} m, 뒤로 가서 x {x:.2f} | 도랑 x 3 m: {g2.events}, x {x2:.2f}")
+
+
+def test_cliff_guard_no_alarm_on_rough_and_ruts():
+    go = [{"t": 1.0, "action": "set_command", "vx": 0.35, "yaw_rate": 0.0}]
+    out = []
+    for name in ("rough_rut", "rut_crossing"):
+        scn = yaml.safe_load((ROOT / f"scenarios/{name}.yaml").read_text())
+        fell, x, g = _cliff_run(scn, 16.0, go)
+        assert fell is None and g.events == [], (name, fell, g.events)
+        out.append(f"{name} x {x:.1f} m")
+    print("    경고 없음: " + ", ".join(out))
 
 
 if __name__ == "__main__":

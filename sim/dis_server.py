@@ -29,7 +29,7 @@ from dis_console import envelope as E
 from dis_console import protocol as P
 from dis_console.pdulog import PduRecorder
 
-from .stream import soil_monitor_status
+from .stream import cliff_guard_status, soil_monitor_status
 
 REPORT_DT = 0.2          # 주기 보고 (벽시계 s). 콘솔이 로봇 기준 위치(ahead)를 계산할 수 있게 짧게
 RETAIN_S = 60.0          # 끝난 요청 기억 시간 (벽시계 s)
@@ -217,6 +217,8 @@ class DisScenarioServer:
         elif p.type in (P.CREATE_ENTITY, P.REMOVE_ENTITY) and cosim is None:
             return self._reject(h, key, "DENIED", "NO_CHRONO", "개체는 Chrono 시나리오에서만 (예: scenarios/dis_chrono.yaml)")
         fs = getattr(self.sim, "foot_soil", None)
+        if p.type == P.SET_CLIFF_GUARD and getattr(getattr(self.sim, "controller", None), "cliff_guard", None) is None:
+            return self._reject(h, key, "DENIED", "NO_CLIFF_GUARD", "절벽 감시는 --cliff-guard로 띄운 실행에서만")
         if p.type == P.SET_SHOE and (fs is None or not fs.shoe):
             return self._reject(h, key, "DENIED", "NO_SHOE", "설피는 무른 흙 시나리오에 foot_soil.shoe (설피 크기)가 있을 때만")
         if p.type == P.SET_SOIL and cosim is None and getattr(self.sim, "foot_soil", None) is None:
@@ -397,6 +399,10 @@ class DisScenarioServer:
             if soil["bekker_kphi"] <= 0:
                 raise ValueError("bekker_kphi > 0")
             return {"action": "set_soil", "soil": soil}
+        if p.type == P.SET_CLIFF_GUARD:
+            if not isinstance(b.get("on"), bool):
+                raise ValueError("on: true 또는 false")
+            return {"action": "set_cliff_guard", "enabled": b["on"]}
         if p.type == P.SET_SHOE:
             if not isinstance(b.get("worn"), bool):
                 raise ValueError("worn: true 또는 false")
@@ -466,7 +472,8 @@ class DisScenarioServer:
                      "speed": round(sim.cosim.vehicle["speed"], 2)}])
                 + ([] if getattr(sim, "fleet", None) is None else [dict(v, type="HMMWV") for v in sim.fleet.status()]),
                 **({} if getattr(sim, "drone", None) is None else {"drone": sim.drone.status()}),
-                **({} if soil_monitor_status(sim) is None else {"soil_monitor": soil_monitor_status(sim)})}
+                **({} if soil_monitor_status(sim) is None else {"soil_monitor": soil_monitor_status(sim)}),
+                **({} if cliff_guard_status(sim) is None else {"cliff_guard": cliff_guard_status(sim)})}
         for ent, addr in self.consoles.items():
             pdu = E.DataPdu(self.exercise_id, P.SIM_ENTITY, ent, P.payload(P.REPORT, body))
             self._send(E.encode(pdu), addr)

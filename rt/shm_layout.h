@@ -9,7 +9,7 @@
 namespace rtshm {
 
 constexpr uint32_t MAGIC = 0x47324F52;   // "RO2G"
-constexpr uint32_t VERSION = 16;
+constexpr uint32_t VERSION = 17;
 constexpr int NJ = 12;
 constexpr int NQ = 19, NV = 18;           // Go2 (자유 관절 + 12)
 constexpr int NOISE_DIM = 36;             // sensors/proprio.py ProprioSensors.NOISE_DIM
@@ -95,11 +95,14 @@ struct Estimate {                         // 별도 프로세스 두뇌 -> 관�
   double v_body[3], yaw, contacts[4], pos[3];
   double cmd[2];                          // 두뇌가 쓰는 명령 (가속 제한 뒤 vx, yaw_rate)
   double soil_sink;                       // 무른 흙 알아채기 (control/soil_monitor.py): 추정 침하 (m, 모르면 NaN)
-  uint32_t soil_flags, pad;               // 비트 0: 알아채기 있음, 1: 경고, 2: 멈춰 서 있음
+  uint32_t soil_flags;                    // 비트 0: 알아채기 있음, 1: 경고, 2: 멈춰 서 있음
+  uint32_t cliff;                         // 절벽 감시 (control/cliff_guard.py): 비트 0 있음, 1 경고, 2 멈춤, 3 낭떠러지 (아니면 땅 끝),
+                                          // 4 거리 있음, 5 운용자가 꺼 둠, 비트 8~31 거리 (mm)
 };
 
 struct OpEntry {                          // 운용자 이동 명령: 상태 시각 t 이후 첫 로봇 상태부터 적용 (/cmd_vel_stamped와 같은 뜻)
   double t, vx, yaw_rate;
+  uint32_t kind, value;                   // kind 0: 이동 명령 (vx, yaw_rate), 1: 절벽 감시 켜기·끄기 (value 1 / 0, /control/setting과 같은 뜻)
 };
 
 struct NoiseEntry {                       // 표본 번호 step의 센서 잡음 (관리 프로세스가 미리 채움)

@@ -70,6 +70,11 @@ def status_lines(s):
              f"late_steps={s['late_steps']}"]
     if s.get("soil"):
         lines.append(f"soil:{s['soil']}")
+    cg = s.get("cliff_guard")
+    if cg and cg.get("enabled") is False:
+        lines.append("CLIFF_GUARD_OFF")
+    elif cg and cg.get("warn"):
+        lines.append(f"CLIFF_{'DROP' if cg.get('kind') == 'drop' else 'EDGE'}|dist={cg['dist']:.2f}m" + ("|STOPPED" if cg.get("stop") else ""))
     sm = s.get("soil_monitor")
     if sm and sm.get("sink_cm") is not None:
         lines.append(("HOLD|" if sm.get("holding") else "") + ("SOFT_SOIL|" if sm["alert"] else "") + f"sink={sm['sink_cm']:.1f}cm"
