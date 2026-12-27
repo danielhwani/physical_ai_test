@@ -136,6 +136,19 @@ class SoilMonitor:
                 "soil_hold_events": self.hold_events}
 
 
+def event_lines(mon, printed):
+    """터미널 알림: printed = [알린 경고 수, 알린 멈춤 수] (고쳐 둔다). 새 경고·멈춤 이벤트를 시각 순으로 한 줄씩."""
+    out = []
+    for t, k, cm in mon.events[printed[0]:]:
+        depth = "" if cm is None else f" (발 {cm:.1f} cm 빠짐)"
+        out.append((t, f"[t={t:6.2f}] 경고: 무른 흙{depth}" if k == "soft" else f"[t={t:6.2f}] 무른 흙 경고 해제{depth}"))
+    for t, k, cm in mon.hold_events[printed[1]:]:
+        out.append((t, f"[t={t:6.2f}] 무른 흙에서 멈춰 섬. 대응 (shoe on 등) 뒤 이동 명령으로 다시 출발" if k == "hold" else
+                    f"[t={t:6.2f}] 다시 걷는다" + (" (경고가 풀림)" if k == "go_clear" else "")))
+    printed[0], printed[1] = len(mon.events), len(mon.hold_events)
+    return [s for _, s in sorted(out, key=lambda x: x[0])]
+
+
 class SoilMirror:
     """관리 프로세스 쪽: 별도 프로세스 두뇌 (sim.rt_link shm·ros, sim.runner --controller-node)가 보낸 SoilMonitor.report()로
     상태 보고 (status)와 MOP (mop)를 다시 만든다. 경고·멈춤의 켜짐/꺼짐은 받은 상태가 바뀐 시각으로 기록한다

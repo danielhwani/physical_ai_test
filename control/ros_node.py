@@ -102,9 +102,16 @@ def main():
     steps = [0]
 
     pending_cmds = []          # (적용 시각, vx, yaw_rate)
+    last_out = {"t": None, "cmd": None, "est": None}   # 마지막으로 답한 상태 시각과 보낸 명령·추정 (같은 상태를 다시 받으면 다시 보낸다)
 
     def on_state(msg):
         ls = codec.state(msg)
+        if last_out["t"] is not None and ls["t"] <= last_out["t"] + 1e-9:
+            # 이미 답한 상태를 다시 받았다 (lockstep 관리 프로세스가 답을 못 받아 다시 보냄: 첫 메시지가 연결 전에 사라진 경우).
+            # 걸음을 다시 계산하지 않고 (결과가 바뀌지 않게) 보낸 것을 다시 보낸다
+            pub_cmd.publish(last_out["cmd"])
+            pub_est.publish(last_out["est"])
+            return
         while pending_cmds and pending_cmds[0][0] <= ls["t"] + 1e-6:
             tc, vx, wz = pending_cmds.pop(0)
             if vx is None:                     # 운용자 설정 (/control/setting)
@@ -112,7 +119,8 @@ def main():
             else:
                 ctrl.set_command(vx, wz)
         cmd = ctrl.step(ls)
-        pub_cmd.publish(codec.cmd_msg(cmd))
+        cmd_msg = codec.cmd_msg(cmd)
+        pub_cmd.publish(cmd_msg)
         steps[0] += 1
         if viz and steps[0] % 5 == 0:            # 명령을 보낸 뒤에 (명령 지연에 영향 없게). 디딜 곳 10 Hz, 지도 2 Hz
             snap = ctrl.perception_snapshot()
@@ -134,9 +142,11 @@ def main():
                 pub_cliff.publish(String(data=json.dumps(r)))
                 last_cliff[0] = flags
         e = ctrl.est
-        pub_est.publish(codec.est_msg({"t": cmd["t"], "v_body": e.v_body.tolist(), "yaw": e.yaw, "roll": e.roll,
-                                       "pitch": e.pitch, "contacts": e.contacts.tolist(), "pos": e.pos.tolist(),
-                                       "cmd": ctrl.clock.cmd_f.tolist()}))
+        est_msg = codec.est_msg({"t": cmd["t"], "v_body": e.v_body.tolist(), "yaw": e.yaw, "roll": e.roll,
+                                 "pitch": e.pitch, "contacts": e.contacts.tolist(), "pos": e.pos.tolist(),
+                                 "cmd": ctrl.clock.cmd_f.tolist()})
+        pub_est.publish(est_msg)
+        last_out.update(t=ls["t"], cmd=cmd_msg, est=est_msg)
 
     def on_cmd_vel(msg):
         ctrl.set_command(msg.linear.x, msg.angular.z)

@@ -88,11 +88,18 @@ def status_lines(s):
     if s.get("soil"):
         lines.append(f"soil {s['soil']}")
     sm = s.get("soil_monitor")
+    soil_banner = []
     if sm and sm.get("sink_cm") is not None:          # 로봇이 알아챈 무른 흙 (화면 글자는 ASCII만)
         shoe = "" if sm.get("shoe") is None else ("  shoe ON" if sm["shoe"] else "  shoe off")
-        lines.append(("HOLD (soft soil) - put on shoes, then send a move command  " if sm.get("holding") else
-                      "SOFT SOIL - put on shoes?  " if sm["alert"] and not sm.get("shoe") else "")
-                     + f"sink {sm['sink_cm']:.1f} cm" + shoe)
+        lines.append(f"sink {sm['sink_cm']:.1f} cm" + shoe)
+        if sm.get("holding"):                         # 경고·멈춤: 맨 위에, 경고 색으로 (절벽 경고 아래)
+            soil_banner = [f"!! WARNING: SOFT SOIL - sink {sm['sink_cm']:.1f} cm - STOPPED !!",
+                           "   put on shoes (shoe on), then send a move command (cmd 0.3)" if sm.get("shoe") is False else
+                           "   send a move command (cmd 0.3) to go on"]
+        elif sm.get("alert"):
+            soil_banner = [f"!! SOFT SOIL - sink {sm['sink_cm']:.1f} cm !!"]
+            if sm.get("shoe") is False:
+                soil_banner.append("   put on shoes? (shoe on)")
     for v in s.get("vehicles", []):
         lines.append(f"{v['name']}  dist {v['distance']:.1f} m  speed {v['speed']:.1f} m/s")
     ev = s.get("event")
@@ -102,6 +109,7 @@ def status_lines(s):
     lines += [f"FAULT {n}" + ("" if left is None else f" ({left:.1f}s)") for n, left in faults.items()]
     if s.get("frozen"):
         lines.append("== FROZEN ==")
+    lines[:0] = soil_banner
     cg = s.get("cliff_guard")
     cliff = bool(cg and cg.get("warn"))
     if cg and cg.get("enabled") is False:             # 운용자가 절벽 감시를 껐다: 늘 보이게
@@ -114,7 +122,7 @@ def status_lines(s):
         lines[:0] = [f"!! WARNING: CLIFF AHEAD ({kind}) {cg['dist']:.2f} m !!",
                      "   STOPPED - forward blocked. Back up (cmd -0.2) or turn (cmd 0 0.5)" if cg.get("stop") else
                      "   slow down / turn away"]
-    return lines, bool(faults) or bool(s.get("frozen")) or cliff
+    return lines, bool(faults) or bool(s.get("frozen")) or cliff or bool(soil_banner)
 
 
 def quat_matrix(x, y, z, w):

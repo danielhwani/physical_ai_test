@@ -62,6 +62,7 @@ EVENT_LEAD_S = 1.0          # 별도 프로세스 두뇌에 이동 명령을 미
 VIZ_DT = 0.04               # 가시화 발행 주기 (시뮬레이션 시간 s, 25 Hz)
 CHRONO_LAG_WARN = 0.5      # 실시간, 상한 없음: Chrono가 이만큼(s) 뒤처지면 한 번 경고한다
 CHRONO_MAX_LAG = 0.2       # 실시간: Chrono가 이만큼(s) 뒤처지면 코어를 멈추고 절반까지 따라잡으면 다시 돈다
+RESEND_S = 2.0                                   # lockstep: ROS 두뇌 답이 이만큼 (s) 없으면 같은 상태를 다시 보낸다
 SENSOR_WORKERS = 2          # 실시간 LiDAR 작업 프로세스 수 (스캔 한 번 약 98 ms라 10 Hz에 하나로는 모자람, sim/rt_sensor.py)
 
 
@@ -333,8 +334,9 @@ class RosBrain(InprocBrain):
         if got:                                    # 두뇌 노드가 다른 형식으로 떴다 (다른 PC에서 --ros-msg가 다름)
             raise RuntimeError(f"두뇌 노드의 메시지 형식이 다르다: {sorted(got)} (이쪽 {want}). "
                                f"두뇌 노드를 --ros-msg {self.bridge.codec.mode}로 띄울 것")
-        return self.bridge.node.count_subscribers("/robot/low_state") > 0 and \
-            self.bridge.node.count_subscribers("/cmd_vel_stamped") > 0
+        n = self.bridge.node             # 두 방향 모두: 두뇌가 상태·명령을 구독하고, 두뇌의 관절 명령을 이쪽이 받는다
+        return n.count_subscribers("/robot/low_state") > 0 and n.count_subscribers("/cmd_vel_stamped") > 0 and \
+            n.count_publishers("/robot/low_cmd") > 0
 
     def command(self, t, vx, wz):
         self.bridge.publish_cmd_vel(vx, wz, t)
@@ -346,8 +348,17 @@ class RosBrain(InprocBrain):
         self.bridge.publish_scan(name, scan)            # 노드가 /sensors/<이름>/points를 구독한다
 
     def on_state(self, ls):
+        self.last_ls = ls
         self.bridge.publish_low_state(ls)
         self.poll()
+
+    def resend(self):
+        """lockstep: 답이 늦으면 같은 상태를 다시 보낸다 (두뇌는 이미 답한 상태면 걸음을 다시 계산하지 않고 답만 다시 보낸다).
+        그 김에 두뇌 노드가 살아 있는지 본다 (죽었으면 30초를 기다리지 않고 바로 끝낸다)."""
+        if self.proc is not None and self.proc.poll() is not None:
+            raise RuntimeError(f"두뇌 노드가 끝났다 (종료 코드 {self.proc.returncode}, 기록 폴더의 controller_node.log)")
+        if getattr(self, "last_ls", None) is not None:
+            self.bridge.publish_low_state(self.last_ls)
 
     def poll(self):
         self.bridge.spin_some()
@@ -403,6 +414,8 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
     events, faults = sim.events, {}           # DIS 서버가 같은 목록에 이벤트를 넣는다
     inflight = []                              # 두뇌에 미리 보낸 이동 명령 (적용 시각이 되면 적용된 것으로 기록)
     cliff_printed = [0]                        # 터미널에 알린 절벽 감시 이벤트 수
+    resends = [0]                              # lockstep: 답이 늦어 같은 상태를 다시 보낸 횟수 (ROS 두뇌)
+    soil_printed = [0, 0]                      # 터미널에 알린 무른 흙 경고·멈춤 이벤트 수
     stop_after = [None]                        # 종료: 이 스텝까지 돌고 멈춘다 (sim.runner와 같이 그 주기를 마친 뒤)
     shown_cmds = []                                                # 정보판용 (적용 시각, vx, wz)
     sim.remote = True          # 정보판의 명령 표시를 운용자 명령(sim.command)으로 (두뇌가 다른 프로세스일 수 있다)
@@ -765,6 +778,11 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
                 for ev in cg.events[cliff_printed[0]:]:
                     print(event_text(ev))
                 cliff_printed[0] = len(cg.events)
+            sm = getattr(sim, "soil_remote", None) or (br.node.soil_monitor if br.name == "inproc" else None)
+            if verbose and sm is not None and (len(sm.events), len(sm.hold_events)) != tuple(soil_printed):   # 무른 흙: 터미널에 바로
+                from control.soil_monitor import event_lines
+                for line in event_lines(sm, soil_printed):
+                    print(line)
             if stop_after[0] is not None and e.step >= stop_after[0]:  # 콘솔 종료: 그 주기까지 돌았다
                 link.stop()
                 continue
@@ -879,10 +897,18 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
                     ls = link.read_state()
                     br.on_state(ls)
                     t_end = time.monotonic() + 30
+                    t_resend = time.monotonic() + RESEND_S
                     while (ct := br.cmd_t()) is None or ct < ls["t"] - 1e-9 or not br.est_ready(ls["t"]):   # 두뇌가 이 상태로 명령을 다 쓸 때까지
                         br.poll()
-                        if time.monotonic() > t_end:
+                        now = time.monotonic()
+                        if now > t_end:
                             raise RuntimeError(f"두뇌가 응답하지 않는다 (t={ls['t']:.2f})")
+                        if hasattr(br, "resend") and now > t_resend:   # ROS: 메시지가 연결 전에 사라졌을 수 있다 -> 같은 상태를 다시
+                            br.resend()
+                            resends[0] += 1
+                            if verbose and resends[0] == 1:
+                                print(f"[t={ls['t']:6.2f}] 두뇌 답이 {RESEND_S:g}초 넘게 없어 같은 상태를 다시 보낸다 (ROS 메시지 유실)")
+                            t_resend = now + RESEND_S
                         time.sleep(0.00002)
                 drain_truth()
                 link.fill_noise(R.NOISE_RING // 2)
@@ -929,7 +955,7 @@ def run(scenario, lockstep=False, cpu=5, priority=80, verbose=True, brain="inpro
             "cmd_latency_ms_max": round(float(lat_ms.max()), 1) if lat else None,
             "cmd_late_steps": int((lat_ms > 1000 * link.control_dt + 1e-3).sum()),   # 명령이 한 주기보다 늦게 실행된 주기 수
             "late_applies": len(late_applies),     # 고장·지형 변경이 정한 스텝보다 늦게 걸린 수 (관리 프로세스 지연. 0이 아니면 재실행과 다를 수 있다)
-            "noise_underruns": int(st.noise_underruns), "mlockall": bool(st.locked), "sched_fifo": bool(st.rt_ok),
+            "noise_underruns": int(st.noise_underruns), "brain_resends": resends[0], "mlockall": bool(st.locked), "sched_fifo": bool(st.rt_ok),
         }
         mop["min_vehicle_distance_m"] = round(sim.cosim.min_dist, 3) if sim.cosim is not None and np.isfinite(sim.cosim.min_dist) else None   # 차가 한 번도 안 나왔으면 None
         mop.update(terrain_deformation(terrain0, sim.terrain.applied, terrain=sim.terrain))

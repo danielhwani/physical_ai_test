@@ -17,6 +17,7 @@
    Python 시뮬레이터(sim.runner)로 다시 돌리면 같은 결과다 (실시간 실행에서 늦은 명령·늦게 걸린 변경이 없었을 때).
    실행 도중 시각 없이 보낸 요청(이동, 자국, 링크 두절 감쇠)도 같다
 6. 실시간: 몇 초 돌려 잡음이 모자라지 않고, 모든 스텝을 돌고, 타이밍이 기록된다 (주기 초과 수는 시스템 설정에 달려 판정하지 않음)
+7. ROS 두뇌가 메시지를 잃어도 (lockstep) 같은 상태를 다시 보내 멈추지 않고 결과가 같다. 같은 상태를 두 번 받아도 걸음을 한 번만 계산한다
 """
 import contextlib
 import io
@@ -123,6 +124,54 @@ def test_brain_transports_and_faults_match_python():
             mop, q = rt_link.run(dict(scn), lockstep=True, verbose=False, brain=brain)
         assert np.array_equal(q, ref), (brain, np.abs(q - ref).max())
         assert mop["brain"] == brain and mop["noise_underruns"] == 0
+
+
+def test_ros_brain_recovers_lost_messages():
+    """ROS 두뇌 (lockstep): 상태 메시지가 사라져 답이 없으면 관리 프로세스가 같은 상태를 다시 보내고, 두뇌는 이미 답한 상태면
+    걸음을 다시 계산하지 않고 답만 다시 보낸다 -> 멈추지 않고 결과도 같다 (2026-12-27: 가끔 "두뇌가 응답하지 않는다 (t=0.00)")."""
+    seconds = 3.0
+    _, _, qpos = _python_run(seconds)
+    orig_on_state, orig_resend = rt_link.RosBrain.on_state, rt_link.RESEND_S
+    drop = {0.0, 1.0}                                  # 첫 상태 (연결 직후)와 중간 하나: 처음 보낼 때 버린다
+    sent = set()
+
+    def lossy(self, ls):
+        key = round(ls["t"], 6)
+        self.last_ls = ls
+        if key in drop and key not in sent:
+            sent.add(key)                               # 이번엔 안 보낸다 (사라짐)
+            self.poll()
+            return
+        orig_on_state(self, ls)
+    dup = dict(SCENARIO, duration=seconds)
+    dup["events"] = list(SCENARIO["events"])
+    try:
+        rt_link.RosBrain.on_state, rt_link.RESEND_S = lossy, 0.3
+        with contextlib.redirect_stdout(io.StringIO()):
+            mop, q = rt_link.run(dup, lockstep=True, verbose=False, brain="ros")
+    finally:
+        rt_link.RosBrain.on_state, rt_link.RESEND_S = orig_on_state, orig_resend
+    assert sent == drop and mop["brain_resends"] >= 2, (sent, mop["brain_resends"])
+    assert np.array_equal(q, qpos[-1]), np.abs(q - qpos[-1]).max()
+    # 이미 답한 상태를 한 번 더 보내도 (답이 늦게 온 경우) 걸음을 두 번 계산하지 않는다
+    orig_poll = rt_link.RosBrain.poll
+    count = {"n": 0}
+
+    def double(self, ls):
+        self.last_ls = ls
+        self.bridge.publish_low_state(ls)
+        if count["n"] < 5:
+            count["n"] += 1
+            self.bridge.publish_low_state(ls)         # 같은 상태 두 번
+        orig_poll(self)
+    try:
+        rt_link.RosBrain.on_state = double
+        with contextlib.redirect_stdout(io.StringIO()):
+            mop2, q2 = rt_link.run(dict(dup), lockstep=True, verbose=False, brain="ros")
+    finally:
+        rt_link.RosBrain.on_state = orig_on_state
+    assert np.array_equal(q2, qpos[-1]), np.abs(q2 - qpos[-1]).max()
+    print(f"    상태 {sorted(drop)} s를 버려도 다시 보내 같음 (다시 보냄 {mop['brain_resends']}번), 같은 상태 두 번 보내도 같음")
 
 
 def test_realtime_shm_brain():

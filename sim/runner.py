@@ -16,6 +16,7 @@ import datetime as dt
 import json
 import os
 import platform
+import subprocess
 import threading
 import time
 from collections import deque
@@ -97,6 +98,20 @@ def parse_value(text):
         except ValueError:
             pass
     return yaml.safe_load(text)
+
+
+def _stop_procs(procs, wait_s=3.0):
+    """보조 프로세스에 종료 신호를 보내고 끝날 때까지 잠깐 기다린다 (끝나기 전에 다음 실행이 뜨면 옛 두뇌 노드가
+    ROS2에 남아 새 실행의 연결 확인을 속인다). 안 끝나면 kill."""
+    procs = [p for p in procs if p.poll() is None]
+    for p in procs:
+        p.terminate()
+    end = time.monotonic() + wait_s
+    for p in procs:
+        try:
+            p.wait(timeout=max(end - time.monotonic(), 0.05))
+        except subprocess.TimeoutExpired:
+            p.kill()
 
 
 def enable_cliff_guard(scn):
@@ -657,9 +672,7 @@ def run(args):
     displays, helpers = [], []   # 창(닫으면 시험 종료) / 보조 프로세스(끝나면 정리)
 
     def _cleanup_helpers():      # 오류로 끝나도 보조 프로세스 (별도 두뇌 노드 등)를 남기지 않는다 (남으면 다음 실행에 끼어든다)
-        for p in [p for _, p in displays] + helpers:
-            if p.poll() is None:
-                p.terminate()
+        _stop_procs([p for _, p in displays] + helpers)
     import atexit
     atexit.register(_cleanup_helpers)
 
@@ -732,6 +745,7 @@ def run(args):
     ctrl_dt = sim.decim * m.opt.timestep
     energy_total, fell_at = 0.0, None
     cliff_printed = 0                         # 터미널에 알린 절벽 감시 이벤트 수
+    soil_printed = [0, 0]                     # 터미널에 알린 무른 흙 경고·멈춤 이벤트 수
     start_xy = d.qpos[:2].copy()
     terrain0 = sim.terrain.applied.copy()     # 지면 변형량 MOP 기준
     est_err_v, est_err_yaw = [], []           # 추정 오차 (판정자 쪽에서만 참값과 비교)
@@ -904,6 +918,11 @@ def run(args):
                 for ev in cliff.events[cliff_printed:]:
                     print(event_text(ev))
                 cliff_printed = len(cliff.events)
+            soilmon = getattr(sim.controller, "soil_monitor", None) if sim.remote is None else getattr(sim, "soil_remote", None)
+            if soilmon is not None and (len(soilmon.events), len(soilmon.hold_events)) != tuple(soil_printed):   # 무른 흙: 터미널에 바로
+                from control.soil_monitor import event_lines
+                for line in event_lines(soilmon, soil_printed):
+                    print(line)
             if fell_at is None and sim.fallen(roll, pitch):
                 fell_at = d.time
                 print(f"[t={d.time:6.2f}] FALL detected" + (f" (--after-fall: {args.after_fall:g}초 더 돌린다)"
@@ -1019,9 +1038,7 @@ def run(args):
                 time.sleep(0.2)
         except KeyboardInterrupt:
             pass
-    for p in [p for _, p in displays] + helpers:
-        if p.poll() is None:
-            p.terminate()
+    _stop_procs([p for _, p in displays] + helpers)
     if bridge:
         bridge.close()
     stats = sim.close()

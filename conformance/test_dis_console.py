@@ -23,6 +23,7 @@
    원본 PDU가 DIS_test 형식 jsonl과 pcap으로 남는다
 9. 절벽 감시 끄기·켜기 (cliff off / cliff on): 감시 없는 실행은 거부, 절벽 앞에서 멈춘 로봇은 앞으로 가라 해도 서 있고
    cliff off 뒤에는 떨어진다. 이 세션도 기록으로 다시 돌리면 비트 단위로 같다
+10. 콘솔 알림: 무른 흙·절벽 경고가 바뀌면 watch 없이 바로 알린다
 시뮬레이터 서버는 이 PC 안(127.0.0.1)의 빈 포트를 쓴다.
 """
 import contextlib
@@ -464,6 +465,28 @@ def test_cliff_guard_off_and_on():
     finally:
         sim2.close()
     print(f"    {g.events}, cliff off 뒤 {fell} s에 떨어짐, 기록으로 다시 돌려 같음")
+
+
+def test_console_pushes_soil_and_cliff_alerts():
+    """콘솔은 무른 흙·절벽 경고가 바뀔 때 watch 없이 바로 알린다 (같은 상태가 이어지면 다시 알리지 않는다)."""
+    out = []
+    con = Console.__new__(Console)
+    con.out = out.append
+    reports = [{"t_sim": 1.0, "soil_monitor": {"alert": False, "holding": False, "sink_cm": 0.5, "shoe": False}},
+               {"t_sim": 5.4, "soil_monitor": {"alert": True, "holding": True, "sink_cm": 4.7, "shoe": False}},
+               {"t_sim": 5.6, "soil_monitor": {"alert": True, "holding": True, "sink_cm": 4.9, "shoe": False}},
+               {"t_sim": 10.1, "soil_monitor": {"alert": True, "holding": False, "sink_cm": 3.5, "shoe": True},
+                "cliff_guard": {"warn": True, "stop": False, "dist": 1.2, "kind": "edge", "enabled": True}},
+               {"t_sim": 11.0, "soil_monitor": {"alert": True, "holding": False, "sink_cm": 3.4, "shoe": True},
+                "cliff_guard": {"warn": True, "stop": True, "dist": 0.96, "kind": "edge", "enabled": True}},
+               {"t_sim": 13.4, "soil_monitor": {"alert": False, "holding": False, "sink_cm": 2.2, "shoe": True},
+                "cliff_guard": {"warn": False, "stop": False, "dist": None, "kind": None, "enabled": False}}]
+    for r in reports:
+        con._soil_notice(r)
+        con._cliff_notice(r)
+    want = ["무른 흙 (발 4.7 cm 빠짐)! 멈춰 섰다. shoe on", "다시 걷는다", "앞 1.20 m에 절벽", "앞 0.96 m에서 멈췄다",
+            "무른 흙 경고 해제", "절벽 감시가 꺼졌다"]
+    assert len(out) == len(want) and all(w in o for w, o in zip(want, out)), out
 
 
 def test_stand_up_after_link_loss():

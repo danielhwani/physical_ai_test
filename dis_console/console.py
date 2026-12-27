@@ -168,6 +168,7 @@ class Console:
                     self.has_control = False
                     self.out(f"  제어권이 풀렸다 (지금 제어: {owner or '없음'}). 다시 받으려면 take")
                 self._cliff_notice(self.report)
+                self._soil_notice(self.report)
                 if self.watch and self.report_rx >= self.next_watch:      # 보고는 0.2 s마다, 표시는 1 s마다
                     self.next_watch = self.report_rx + 1.0
                     self.out(self.format_report())
@@ -266,6 +267,27 @@ class Console:
                 return "제어권을 내놓았다 (관찰)"
         return f"{result} {body.get('reason_code', '')} {body.get('detail', '')}".rstrip()
 
+    def _soil_notice(self, r):
+        """무른 흙 경고·멈춤이 바뀌면 watch와 상관없이 바로 알린다."""
+        sm = r.get("soil_monitor") or {}
+        state = (bool(sm.get("alert")), bool(sm.get("holding")))
+        prev = getattr(self, "_soil_state", (False, False))
+        if state == prev:
+            return
+        self._soil_state = state
+        t = r.get("t_sim", 0.0)
+        depth = "" if sm.get("sink_cm") is None else f" (발 {sm['sink_cm']:.1f} cm 빠짐)"
+        shoe = sm.get("shoe")                         # None: 설피 없는 시나리오
+        if state[1] and not prev[1]:
+            self.out(f"  [경고 t={t:.1f}] 무른 흙{depth}! 멈춰 섰다. "
+                     + ("shoe on 뒤 cmd 0.3으로 다시 출발 (그냥 가려면 cmd만)" if shoe is False else "cmd로 다시 출발"))
+        elif state[0] and not prev[0]:
+            self.out(f"  [경고 t={t:.1f}] 무른 흙{depth}!" + (" 설피를 신으려면 shoe on" if shoe is False else ""))
+        if prev[1] and not state[1]:
+            self.out(f"  [알림 t={t:.1f}] 다시 걷는다")
+        if prev[0] and not state[0]:
+            self.out(f"  [알림 t={t:.1f}] 무른 흙 경고 해제{depth}")
+
     def _cliff_notice(self, r):
         """절벽 감시 상태가 바뀌면 watch와 상관없이 바로 알린다 (경고 / 멈춤 / 해제)."""
         cg = r.get("cliff_guard") or {}
@@ -285,7 +307,7 @@ class Console:
             self.out(f"  [경고 t={t:.1f}] 앞{dist}에 절벽 ({kind})! 더 가면 멈춘다")
         elif state == "stop":
             self.out(f"  [경고 t={t:.1f}] 절벽 ({kind}) 앞{dist}에서 멈췄다. 앞으로는 못 간다: cmd -0.2 (뒤로) 또는 cmd 0 0.5 (돌기)")
-        elif prev in ("warn", "stop"):
+        elif prev in ("warn", "stop") and state != "off":           # 꺼서 풀린 것은 위 [주의]로 알렸다
             self.out(f"  [알림 t={t:.1f}] 절벽 경고 해제: 앞으로 갈 수 있다")
 
     def format_report(self):
